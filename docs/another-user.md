@@ -1,6 +1,6 @@
 # Running as another OS user
 
-An agent can run as a different operating-system user than the program that drives it, a sandbox user for instance. The caller gives the session one **run-as prefix**, such as:
+An agent can run as a different operating-system user than the program that drives it, a sandbox user dedicated to it for instance ([Integration](integration.md)). The caller gives the session one **run-as prefix**, such as:
 
 ```
 sudo -n -u <user> -H --
@@ -14,7 +14,7 @@ The library uses that one prefix twice:
   sudo -n -u <user> -H -- env PATH=<that user's tool paths> KEY=VALUE … /bin/sh -c 'cd <a directory that user can enter> && exec <agent command>'
   ```
 
-- **To end the agent's processes.** At the end of a session, the library signals the processes the agent started as that user, through the same prefix ([Ending](session.md#ending)). The caller itself cannot signal another user's processes. The prefix's user must therefore be able to run `kill` through it.
+- **To end the agent.** The caller itself cannot signal another user's processes, so the library kills the agent process as that user, through the same prefix, and checks the kill's result instead of assuming it ([Ending](session.md#ending)). A user-wide end, on the caller's request, goes through the prefix as well. The prefix's user must therefore be able to run `kill` through it.
 
 ## Getting the prefix right
 

@@ -1,0 +1,37 @@
+# Integration: a sandbox user for each agent
+
+A program that drives agents through this library runs each agent under an operating-system user of its own, a sandbox user dedicated to that agent. This page says why, and how to set one up. The prefix that runs an agent as another user, and its traps, is [Another user](another-user.md).
+
+## Why
+
+An agent starts processes of its own: shell commands, test runs, servers, each tool in a process group of its own. Ending the agent ends the agent process and proves it ([Ending](session.md#ending)). Its descendants are beyond what the library can follow on macOS, which is told under [What ending does not reach](session.md#what-ending-does-not-reach).
+
+A dedicated user closes what the library cannot:
+
+- **Tools that outlive the agent.** A tool started late, or detached from the agent, still runs as the agent's user, which it cannot shed. Ending every process of that user reaches it, without any process tree.
+- **A process id reused by another process.** A user-wide end selects processes by their user at the moment the signal is sent, not by a process id read earlier, so it never reaches a process of another user that has taken over an old id.
+- **Proof that the work stopped.** After a user-wide end, the processes of that user still running are the evidence. The end can be asked for again until the caller is satisfied.
+- **What the agent can reach.** The agent and its tools read and write only what that user may. Files and credentials of the program that drives it stay out of reach.
+
+The library offers the user-wide end on the caller's request and never by itself, because only the caller knows whether a user is dedicated.
+
+## What a user-wide end also ends
+
+A user-wide end ends every process of that user, whatever started it:
+
+- **The operating system's own per-user services.** macOS starts services of its own under any user that runs programs: preferences, trust, keychain and notification services among them. A user-wide end ends them too, and the system starts them again when they are next needed, so they may appear among the processes reported after it.
+- **Any other program of that user.** A login session, a long-running service or a second agent under the same user ends with it.
+
+A user-wide end is therefore only safe for a user that runs nothing but the one agent.
+
+## Hermes
+
+Hermes runs its tools inside its gateway, a long-running process of its own, and not inside the `hermes acp` process the library starts ([Given context](given-context.md#hermes-agent)). Hermes's tools therefore run as the gateway's user, and that user is what contains them. A user-wide end of the gateway's user ends the gateway too, and every Hermes session needs the gateway running. The library does not start it, so it is started again before the next Hermes session.
+
+## Setting up a sandbox user
+
+- **The user.** Create one user per agent, with no administrator rights and no right to run anything as another user. A user that can change its identity can leave the boundary.
+- **The sudo rule.** The program that drives the agent runs commands as that user, and as no other, without a password, for example `<caller> ALL=(<agent-user>) NOPASSWD: ALL`. The library uses that one rule to start the agent, to end it, and for a user-wide end, all through the same prefix (`sudo -n -u <agent-user> -H --`).
+- **A shared work folder.** The sessions' working directories lie in a folder both users can read and write, outside the caller's home, which the sandbox user cannot enter. The agent process also starts in a directory that user can enter ([Another user](another-user.md#getting-the-prefix-right)).
+- **PATH.** The agents and their runtimes, Node.js for the npm adapters and Python for Hermes, are installed where that user can run them, and the prefix's PATH names those places ([Another user](another-user.md#getting-the-prefix-right)).
+- **Logins.** Each agent is signed in under that user: its subscription or API key lives in that user's own configuration. The library performs no login.

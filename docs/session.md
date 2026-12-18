@@ -16,6 +16,8 @@ The agent assigns the session an id, and the library reports it when the session
 
 The library starts each agent by its usual command. A caller whose adapter is installed at a pinned path gives that command instead.
 
+A start that does not complete ends its agent. If the agent refuses the opening request, or the start is interrupted before the agent answers it, for any reason including the caller's own interrupt, the library ends the agent process, as under [Ending](#ending), before the failure reaches the caller. No agent is left running without a handle to end it.
+
 ## A turn
 
 The caller sends a prompt. When the turn ends, it receives:
@@ -47,18 +49,27 @@ An agent may start a turn that no prompt asked for. A Claude session does this w
 
 ## Ending
 
-Ending a session ends every process the agent started, in this order:
+Ending the agent ends the one agent process the library started, and with it every session that process holds, in this order:
 
 1. **Close the agent's input,** then wait. A healthy agent usually ends its own tools and exits.
-2. **Terminate the started process,** then wait. Under a [run-as prefix](another-user.md), `sudo` relays the signal to the agent.
-3. **Kill, as the agent's own user, every process the agent started.** The library finds them as the process tree under the started process and by the process group of each process in that tree.
-4. **Only then end the started process.**
+2. **Terminate the agent,** then wait. Under a [run-as prefix](another-user.md) the library started `sudo`, and `sudo` relays the signal to the agent it runs.
+3. **Kill the agent process itself,** as the agent's own user. A hung agent survives the death of its wrapper: killing the `sudo` that started it leaves the agent running, orphaned, and no longer reachable through the wrapper. `sudo` does not relay a kill either. So the library kills the agent, not its wrapper, through the same prefix.
 
-The order follows from two facts about agent processes:
+A healthy agent never reaches step 3. On input close it usually ends its running tools itself within a few seconds and exits. Codex may outlast the wait, and then the terminate step ends it, again with its tools.
 
-- **A hung agent survives the death of its wrapper.** Killing the `sudo` that started it leaves the agent and all its tools running, orphaned, and no longer reachable through the wrapper. Its processes must therefore be found while the wrapper still stands.
-- **Each tool runs in a process group of its own.** Both Codex and Claude start every shell command in a new group, so a signal to the agent's group misses them. Under a run-as prefix the caller cannot signal another user's group at all.
+The library proves the end instead of assuming it:
 
-Before it kills anything in step 3, the library reads the processes again. It kills only a process whose process group, or whose chain of parents, still matches what it found, so a process id the system has since given to another process is left alone.
+- It knows the agent process by its process id together with the moment that process started. A process id the system has since given to another process is therefore never taken for the agent, and never signalled.
+- It checks the result of every kill it sends.
+- It counts the agent ended only once that process is seen gone. An end that lacks this evidence says so and leaves the agent not ended, and ending it again tries again.
 
-A healthy agent leaves nothing for step 3. On input close it usually ends its running tools itself within a few seconds and exits. Codex may outlast the wait, and then the terminate step ends it, again with its tools.
+### What ending does not reach
+
+The agent's own process is all that ending ends and proves. The processes the agent started can outlive it:
+
+- **Each tool runs in a process group of its own.** Both Codex and Claude start every shell command in a new group, so a signal to the agent's group misses them.
+- **A process can detach from the agent** while it runs or while it ends, as a hung agent detaches from its wrapper.
+
+On macOS no program can follow all of them from the outside. The system offers no way to follow a process's children as they are created, and no way for a program to adopt the orphans of its own children: an orphan passes to the system's first process, and its link to the agent is lost. A process tree read at the end therefore misses whatever started or detached around the reading. The library reads none and promises nothing about the agent's descendants.
+
+What does contain them is the user the agent runs as. Every process the agent starts inherits that user, and a user with no right to become another cannot shed it. For an agent run under a user dedicated to it, the library offers a second, explicit end: it ends **every process of that user**, through the run-as prefix, and reports the processes of that user still running after it. The caller may ask for it again. Ending the agent never does this by itself, because only the caller knows whether the user is dedicated. How to set up such a user, and what else a user-wide end ends, is [Integration](integration.md).
