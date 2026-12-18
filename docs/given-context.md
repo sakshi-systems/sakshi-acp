@@ -1,0 +1,74 @@
+# What a session is given besides the prompt
+
+A session is shaped by more than its prompts:
+
+- a system prompt;
+- the tools it may and may not use;
+- the environment of the agent and of its tools;
+- the settings, memory files, skills, hooks and MCP servers the harness loads.
+
+The three harnesses let a client set these in very different places. Some are set **per session**, when the session starts. Some only **per agent process**, through the environment or configuration the process is started with, so sessions that differ need separate processes. The caller gives that environment when it starts the agent, and it reaches the agent process also under a [run-as prefix](another-user.md). The library passes the values through and never logs them. Some only in **the harness's own profile**, its configuration on disk, so sessions that differ need separate profiles. The library sets each value at the level its harness allows. A session asked for a value its harness cannot set per session is **refused at its start**. The refusal names the value and where that harness allows it: per agent process, or in its profile. A session is never started with the value dropped, because a deny list that is silently not enforced gives a role the tool it was denied.
+
+## Claude Code
+
+Nearly everything is set per session, through the options the adapter passes to Claude Code.
+
+| What | Where | How |
+|---|---|---|
+| System prompt, replace or append | per session | ACP's own system-prompt field, in override or append mode |
+| Tools denied | per session | a denied-tools list; the adapter adds its own entries to it |
+| Tool set, restricted | per session | the base tool set. Restricting the tool set and auto-approving tools are different options: auto-approval restricts nothing |
+| Environment of the tools | per session | an environment merged over the agent's own, which reaches its shell |
+| Environment of the agent | per agent process | the start command |
+| Settings sources | per session | which of the user, project and local settings load |
+| Memory files (CLAUDE.md) | per session | they follow the settings sources, plus exclusions and an auto-memory switch |
+| Skills | per session | an explicit skill list. An empty list also turns the bundled skills off; a list that names skills leaves them alone |
+| Hooks | per session | file hooks follow the settings sources, with a switch that turns them all off |
+| MCP servers | per session | servers named at the start are added; a strict switch drops the user's own MCP configuration |
+
+**Cutting the user settings source drops the login when the token lives there.** A subscription token kept in the user's settings is part of that source. A session started without it fails its first turn with "Authentication required". To isolate a session from the user's skills, memory, hooks and MCP while keeping that login, keep the user source and turn the others off by their own switches.
+
+## Codex
+
+Only instructions are set per session, and only appended.
+
+| What | Where | How |
+|---|---|---|
+| Instructions, append | per session | ACP's system-prompt field in append mode, sent as developer instructions |
+| Instructions, replace | not available | a replace request is refused when the session starts |
+| Base instructions | per agent process | Codex's configuration given to the adapter process |
+| Tools denied | per agent process | Codex's feature switches in that configuration. Per session there are only the sandbox modes and a planning mode |
+| Environment of the tools | per agent process | Codex's shell-environment policy |
+| AGENTS.md, user configuration, skills, hooks | per agent process | that configuration, or a separate Codex home directory. A separate home also leaves behind the login stored in the user's home |
+| MCP servers | per session, add only | servers named at the start are added; the user's own cannot be removed per session |
+
+Sessions that need different tools, environments or sources run in **one agent process per distinct profile**, each started with its own configuration.
+
+## Hermes Agent
+
+Hermes takes only a working directory, MCP servers and its model and effort per session.
+
+| What | Where | How |
+|---|---|---|
+| Model, effort | per session | set after the session starts |
+| MCP servers | per session | servers named at the start are used, alongside the profile's own |
+| System prompt | profile | Hermes's configuration; a system prompt sent with the session is ignored |
+| Tools and toolsets | profile | Hermes's configuration |
+| Environment of the tools | the gateway | Hermes runs its tools inside its gateway process, with the gateway's environment, not the `hermes acp` process's |
+| Context files, memory | per agent process | one switch turns them all off together |
+| Skills, plugins, hooks | profile and the gateway | — |
+
+Sessions that need different prompts or tools use **one Hermes profile per distinct role**.
+
+## Enforcing a deny list
+
+A session can carry a deny list of tools, and an allowed list. An entry in either matches a tool's name or its ACP kind, such as `execute` or `edit`. The library enforces the lists in one of two ways, depending on the harness:
+
+- **Where the harness has a native option, the library uses it.** Claude takes a denied-tools list per session. A denied tool is unavailable to the model, which is told so if it tries the tool. Codex's tool switches apply per agent process.
+- **Where the harness asks before acting, the library's answer enforces it.** Hermes asks for permission before running any command. The library approves a request only for an allowed tool and refuses the rest.
+
+A session runs **unattended**:
+
+- each agent runs in its least-asking mode that still leaves the deny list enforceable. For Hermes, whose least-asking mode does not ask before file edits, a deny list covering edits needs its default mode; that interaction is untested;
+- every permission request the agent sends is answered from the session's tool list;
+- no turn waits for a person.

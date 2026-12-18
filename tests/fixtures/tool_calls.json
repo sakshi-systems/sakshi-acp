@@ -1,0 +1,36 @@
+{
+  "_about": "Tool-call updates as the pinned adapters streamed them in recorded turns, with ids and paths replaced by placeholders, and the calls a fault must carry.",
+  "claude": {
+    "updates": [
+      {"sessionUpdate": "tool_call", "toolCallId": "<call-1>", "title": "Terminal", "kind": "execute", "status": "pending", "name": "Bash"},
+      {"sessionUpdate": "tool_call_update", "toolCallId": "<call-1>", "title": "echo hi"},
+      {"sessionUpdate": "tool_call_update", "toolCallId": "<call-1>", "status": "failed"}
+    ],
+    "calls": [
+      {"id": "<call-1>", "name": "Bash", "kind": "execute", "title": "echo hi", "status": "failed"}
+    ]
+  },
+  "codex": {
+    "updates": [
+      {"sessionUpdate": "tool_call", "toolCallId": "<call-1>", "title": "printf 'hi' > hello.txt", "kind": "execute", "status": "in_progress", "name": "exec_command"},
+      {"sessionUpdate": "tool_call_update", "toolCallId": "<call-1>", "status": "completed"},
+      {"sessionUpdate": "tool_call", "toolCallId": "<call-2>", "title": "printf '\\nagain' >> hello.txt", "kind": "execute", "status": "in_progress", "name": "exec_command"}
+    ],
+    "calls": [
+      {"id": "<call-1>", "name": "exec_command", "kind": "execute", "title": "printf 'hi' > hello.txt", "status": "completed"},
+      {"id": "<call-2>", "name": "exec_command", "kind": "execute", "title": "printf '\\nagain' >> hello.txt", "status": "in_progress"}
+    ]
+  },
+  "hermes": {
+    "updates": [
+      {"sessionUpdate": "tool_call", "toolCallId": "<call-1>", "title": "write_file: <work>/hello.txt", "kind": "edit"},
+      {"sessionUpdate": "tool_call_update", "toolCallId": "<call-1>", "kind": "edit", "status": "completed"},
+      {"sessionUpdate": "tool_call", "toolCallId": "<call-2>", "title": "read_file: hello.txt", "kind": "read"},
+      {"sessionUpdate": "tool_call_update", "toolCallId": "<call-2>", "kind": "read", "status": "completed"}
+    ],
+    "calls": [
+      {"id": "<call-1>", "name": "write_file", "kind": "edit", "title": "write_file: <work>/hello.txt", "status": "completed"},
+      {"id": "<call-2>", "name": "read_file", "kind": "read", "title": "read_file: hello.txt", "status": "completed"}
+    ]
+  }
+}
