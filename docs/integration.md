@@ -4,7 +4,7 @@ A program that drives agents through this library runs each agent under an opera
 
 ## Why
 
-An agent starts processes of its own: shell commands, test runs, servers, each tool in a process group of its own. Ending the agent ends the agent process and proves it ([Ending](session.md#ending)). Its descendants are beyond what the library can follow on macOS, which is told under [What ending does not reach](session.md#what-ending-does-not-reach).
+An agent starts processes of its own: shell commands, test runs, servers, each tool in a process group of its own. Ending the agent ends the agent process and proves it ([Ending](session.md#ending)). Its descendants are beyond what the library follows, which is told under [What ending does not reach](session.md#what-ending-does-not-reach).
 
 A dedicated user closes what the library cannot:
 
@@ -19,7 +19,7 @@ The library offers the user-wide end on the caller's request and never by itself
 
 A user-wide end ends every process of that user, whatever started it:
 
-- **The operating system's own per-user services.** macOS runs services of its own under any user that runs programs: preferences, trust, keychain and notification services among them. A user-wide end ends them too, and they may be among the processes reported after it.
+- **The operating system's own per-user services.** macOS runs services of its own under any user that runs programs: preferences, trust, keychain and notification services among them. On Linux, a user's own service manager and its services may run under that user. A user-wide end ends them too. On macOS some start again on their own at once, the notification service among them, so they may be among the processes reported after it.
 - **Any other program of that user.** A login session, a long-running service or a second agent under the same user ends with it.
 
 A user-wide end is therefore only safe for a user that runs nothing but the one agent.

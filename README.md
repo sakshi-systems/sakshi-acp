@@ -29,7 +29,7 @@ One Python client for three coding agents over the [Agent Client Protocol](https
 
 ## Requirements
 
-Python 3.12 or later, standard library only. Node.js 22 or later for the two npm adapters. Hermes Agent with its `acp` extra and a running gateway, for Hermes sessions.
+macOS or Linux, whose process records the library reads; any other system is refused when an agent starts. Python 3.12 or later, standard library only. Node.js 22 or later for the two npm adapters. Hermes Agent with its `acp` extra and a running gateway, for Hermes sessions.
 
 ## Tested against
 
