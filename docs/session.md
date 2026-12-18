@@ -14,6 +14,8 @@ The library has no default of its own for any of them. The agents name the model
 
 The agent assigns the session an id, and the library reports it when the session starts.
 
+The library starts each agent by its usual command. A caller whose adapter is installed at a pinned path gives that command instead.
+
 ## A turn
 
 The caller sends a prompt. When the turn ends, it receives:
@@ -56,5 +58,7 @@ The order follows from two facts about agent processes:
 
 - **A hung agent survives the death of its wrapper.** Killing the `sudo` that started it leaves the agent and all its tools running, orphaned, and no longer reachable through the wrapper. Its processes must therefore be found while the wrapper still stands.
 - **Each tool runs in a process group of its own.** Both Codex and Claude start every shell command in a new group, so a signal to the agent's group misses them. Under a run-as prefix the caller cannot signal another user's group at all.
+
+Before it kills anything in step 3, the library reads the processes again. It kills only a process whose process group, or whose chain of parents, still matches what it found, so a process id the system has since given to another process is left alone.
 
 A healthy agent leaves nothing for step 3. On input close it usually ends its running tools itself within a few seconds and exits. Codex may outlast the wait, and then the terminate step ends it, again with its tools.

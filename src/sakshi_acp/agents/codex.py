@@ -46,5 +46,10 @@ class Codex(AgentProfile):
                 return "transient"
         return "other"
 
+    def resets_at(self, error: RpcError) -> str | None:
+        if error.code == -32003 and isinstance(error.data, dict):
+            return error.data.get("resetsAt")
+        return None
+
 
 CODEX = Codex()

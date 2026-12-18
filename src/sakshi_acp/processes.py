@@ -97,13 +97,10 @@ def _signal(send: Callable[[int, int], None], target: int) -> None:
 
 @dataclass
 class Ending:
-    """The measured order for ending an agent, with its seams open for a test."""
+    """The measured order for ending an agent, with its two waits."""
 
     input_grace: float = 5.0
     term_grace: float = 5.0
-    list_processes: Callable[[], list[ProcessRow]] = list_processes
-    kill_as: Callable[[RunAs | None, Sequence[int], Sequence[int]], None] = kill_as
-    sleep: Callable[[float], None] = time.sleep
 
     def end(self, process: subprocess.Popen, close_input: Callable[[], None], run_as: RunAs | None) -> None:
         """End the agent in the measured order.
@@ -113,13 +110,13 @@ class Ending:
         among them. 4. Only then kill the started process. The tree is read while the started
         process still stands: an agent whose wrapper died is no longer reachable through it.
         """
-        found = tree_under(process.pid, self.list_processes())
+        found = tree_under(process.pid, list_processes())
         close_input()
-        if not self._wait(process, self.input_grace):
-            self._terminate(process)
-            if not self._wait(process, self.term_grace):
-                found += tree_under(process.pid, self.list_processes())
-        self._kill_survivors(process, found, run_as)
+        if not _wait(process, self.input_grace):
+            _terminate(process)
+            if not _wait(process, self.term_grace):
+                found += tree_under(process.pid, list_processes())
+        _kill_survivors(process, found, run_as)
         if process.poll() is None:
             try:
                 process.kill()
@@ -130,29 +127,54 @@ class Ending:
         except subprocess.TimeoutExpired:
             pass
 
-    def _kill_survivors(self, process: subprocess.Popen, found: list[ProcessRow],
-                        run_as: RunAs | None) -> None:
-        alive = {row[0] for row in self.list_processes()}
-        survivors = [row for row in found if row[0] in alive]
-        if not survivors:
-            return
-        pids = sorted({row[0] for row in survivors})
-        groups = sorted({row[2] for row in survivors if row[2] != process.pid})
-        self.kill_as(run_as, pids, groups)
 
-    @staticmethod
-    def _terminate(process: subprocess.Popen) -> None:
-        try:
-            process.terminate()
-        except ProcessLookupError:
-            pass
+def still_ours(found: Sequence[ProcessRow], now: Sequence[ProcessRow], root: int) -> list[ProcessRow]:
+    """The found processes that still run as found: the same process group, or a parent chain that
+    still leads into what was found. A process id the system has since given to another process is
+    left out."""
+    found_pgid = {pid: pgid for pid, _, pgid in found}
+    known = set(found_pgid) | {root}
+    parent = {pid: ppid for pid, ppid, _ in now}
+    kept = []
+    for pid, ppid, pgid in now:
+        if pid not in found_pgid:
+            continue
+        if pgid == found_pgid[pid] or _leads_into(ppid, parent, known):
+            kept.append((pid, ppid, pgid))
+    return kept
 
-    def _wait(self, process: subprocess.Popen, grace: float) -> bool:
-        step = 0.1
-        waited = 0.0
-        while waited < grace:
-            if process.poll() is not None:
-                return True
-            self.sleep(step)
-            waited += step
-        return process.poll() is not None
+
+def _leads_into(pid: int, parent: dict[int, int], known: set[int]) -> bool:
+    seen = set()
+    while pid not in seen and pid > 1:
+        if pid in known:
+            return True
+        seen.add(pid)
+        pid = parent.get(pid, 0)
+    return False
+
+
+def _kill_survivors(process: subprocess.Popen, found: list[ProcessRow], run_as: RunAs | None) -> None:
+    survivors = still_ours(found, list_processes(), process.pid)
+    if not survivors:
+        return
+    pids = sorted({row[0] for row in survivors})
+    groups = sorted({row[2] for row in survivors if row[2] != process.pid})
+    kill_as(run_as, pids, groups)
+
+
+def _terminate(process: subprocess.Popen) -> None:
+    try:
+        process.terminate()
+    except ProcessLookupError:
+        pass
+
+
+def _wait(process: subprocess.Popen, grace: float) -> bool:
+    step, waited = 0.1, 0.0
+    while waited < grace:
+        if process.poll() is not None:
+            return True
+        time.sleep(step)
+        waited += step
+    return process.poll() is not None

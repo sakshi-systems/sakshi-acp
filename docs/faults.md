@@ -10,7 +10,7 @@ A turn that fails ends in exactly one of three fault kinds. The caller branches 
 
 ## What a fault carries
 
-Besides its kind and the raw error, every fault carries the **tool calls the turn streamed before it failed**, each with the name and kind the agent gave it. A failed turn may already have edited files or run commands. Whether it did, and whether the turn may be sent again, is the caller's judgment, made from those calls. The library does not reduce them to a yes or no.
+Besides its kind and the raw error, every fault carries the **tool calls the turn streamed before it failed**, each with the name and kind the agent gave it, where it gave them. A failed turn may already have edited files or run commands. Whether it did, and whether the turn may be sent again, is the caller's judgment, made from those calls. The library does not reduce them to a yes or no.
 
 ## How each agent maps onto the kinds
 

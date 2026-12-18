@@ -14,11 +14,13 @@ CASES = [(agent, case) for agent, cases in fixture("errors.json").items() if not
 @pytest.mark.parametrize("agent,case", CASES, ids=[f"{a}: {c['case']}" for a, c in CASES])
 def test_each_recorded_or_published_error_maps_to_its_kind(agent, case):
     error = case["error"]
-    assert AGENTS[agent].fault_kind(RpcError(error["code"], error["message"], error.get("data"))) == case["kind"]
+    raw = RpcError(error["code"], error["message"], error.get("data"))
+    assert AGENTS[agent].fault_kind(raw) == case["kind"]
+    assert AGENTS[agent].resets_at(raw) == case.get("resets_at")
 
 
 def test_a_failed_turn_raises_its_kind_with_the_raw_error_unchanged(fake):
-    error = {"code": -32003, "message": "Usage limit reached", "data": {"resetsAt": "2026-12-21T21:00:00.000Z"}}
+    error = next(c["error"] for c in fixture("errors.json")["claude"] if c["case"] == "usage limit")
     agent = fake("claude", {"session/prompt": {"error": error}})
     session = agent.new_session("/work", model="small", effort="low")
     with pytest.raises(Fault) as raised:

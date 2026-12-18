@@ -16,8 +16,8 @@ Nearly everything is set per session, through the options the adapter passes to 
 | What | Where | How |
 |---|---|---|
 | System prompt, replace or append | per session | ACP's own system-prompt field, in override or append mode |
-| Tools denied | per session | a denied-tools list; the adapter adds its own entries to it |
-| Tool set, restricted | per session | the base tool set. Restricting the tool set and auto-approving tools are different options: auto-approval restricts nothing |
+| Tools denied | per session | a denied-tools list of Claude's own tool names; the adapter adds its own entries to it |
+| Tool set, restricted | per session | the base tool set, by Claude's own tool names. Restricting the tool set and auto-approving tools are different options: auto-approval restricts nothing |
 | Environment of the tools | per session | an environment merged over the agent's own, which reaches its shell |
 | Environment of the agent | per agent process | the start command |
 | Settings sources | per session | which of the user, project and local settings load |
@@ -62,13 +62,18 @@ Sessions that need different prompts or tools use **one Hermes profile per disti
 
 ## Enforcing a deny list
 
-A session can carry a deny list of tools, and an allowed list. An entry in either matches a tool's name or its ACP kind, such as `execute` or `edit`. The library enforces the lists in one of two ways, depending on the harness:
+A session can carry a deny list of tools, and an allowed list. What an entry names depends on the harness, since each list is enforced where that harness can enforce it:
+
+- **On Claude**, the lists take Claude's own tool names, such as `Bash` or `Read`. An ACP tool kind in a Claude list is refused at the start, because Claude would not apply it.
+- **On Hermes**, the lists take ACP tool kinds, such as `execute` or `edit`, matched against the kind each permission request carries. A tool name in a Hermes list is refused at the start. Under either list, a request that carries no kind is refused.
+
+The library enforces the lists in one of two ways, depending on the harness:
 
 - **Where the harness has a native option, the library uses it.** Claude takes a denied-tools list per session. A denied tool is unavailable to the model, which is told so if it tries the tool. Codex's tool switches apply per agent process.
 - **Where the harness asks before acting, the library's answer enforces it.** Hermes asks for permission before running any command. The library approves a request only for an allowed tool and refuses the rest.
 
 A session runs **unattended**:
 
-- each agent runs in its least-asking mode that still leaves the deny list enforceable. For Hermes, whose least-asking mode does not ask before file edits, a deny list covering edits needs its default mode; that interaction is untested;
+- each agent runs in its least-asking mode that still leaves the deny list enforceable. Hermes's least-asking mode does not ask before file edits, so a Hermes session with a tool list runs in its default mode, which asks before edits too. This was seen on 2026-12-18: with `edit` denied, Hermes asked before writing a file, the library refused, and the file was not written;
 - every permission request the agent sends is answered from the session's tool list;
 - no turn waits for a person.

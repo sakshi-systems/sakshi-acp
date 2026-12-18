@@ -1,6 +1,9 @@
 """The ending order: input, terminate, kill the found tree as the agent's user, then the started process."""
 
-from sakshi_acp.processes import Ending, RunAs, launch_argv, tree_under
+import pytest
+
+from sakshi_acp import processes
+from sakshi_acp.processes import Ending, RunAs, launch_argv, still_ours, tree_under
 
 RUN_AS = RunAs(prefix=("sudo", "-n", "-u", "<user>", "-H", "--"), path="/opt/bin:/usr/bin:/bin", start_dir="/srv/agent")
 
@@ -14,7 +17,7 @@ class FakeProcess:
         self.pid = 100
         self.events = events
         self.exits_on = exits_on
-        self.returncode = None
+        self.returncode = 0 if exits_on == "input" else None
 
     def poll(self):
         return self.returncode
@@ -32,48 +35,62 @@ class FakeProcess:
         return self.returncode
 
 
-def ending(events, alive):
+@pytest.fixture
+def machine(monkeypatch):
+    """The process table and the kills, as the ending sees them."""
+    state = {"events": [], "rows": list(TREE)}
+
     def listing():
-        events.append("list")
-        return [row for row in TREE if row[0] in alive]
+        state["events"].append("list")
+        return list(state["rows"])
 
     def kill_as(run_as, pids, groups):
-        events.append(("kill-as", run_as.prefix, tuple(pids), tuple(groups)))
-        alive.difference_update(pids)
+        state["events"].append(("kill-as", run_as.prefix, tuple(pids), tuple(groups)))
+        state["rows"] = [row for row in state["rows"] if row[0] not in pids]
 
-    return Ending(input_grace=0.3, term_grace=0.3, list_processes=listing, kill_as=kill_as, sleep=lambda s: None)
+    monkeypatch.setattr(processes, "list_processes", listing)
+    monkeypatch.setattr(processes, "kill_as", kill_as)
+    monkeypatch.setattr(processes.time, "sleep", lambda seconds: None)
+    return state
 
 
-def test_a_hung_agent_is_killed_as_its_user_before_its_wrapper():
-    events, alive = [], {100, 101, 102, 103, 104, 999}
-    process = FakeProcess(events, exits_on=None)
-    ending(events, alive).end(process, lambda: events.append("close-input"), RUN_AS)
-    kills = [e for e in events if isinstance(e, tuple)]
+def end(state, exits_on):
+    process = FakeProcess(state["events"], exits_on)
+    Ending(input_grace=0.3, term_grace=0.3).end(process, lambda: state["events"].append("close-input"), RUN_AS)
+    return [e for e in state["events"] if isinstance(e, tuple)]
+
+
+def test_a_hung_agent_is_killed_as_its_user_before_its_wrapper(machine):
+    kills = end(machine, exits_on=None)
     assert kills == [("kill-as", RUN_AS.prefix, (101, 102, 103, 104), (103, 104))]
-    order = [e if isinstance(e, str) else e[0] for e in events if e != "list"]
+    order = [e if isinstance(e, str) else e[0] for e in machine["events"] if e != "list"]
     assert order == ["close-input", "terminate", "kill-as", "kill-started-process"]
-    assert events.index("list") < events.index("close-input")
+    assert machine["events"].index("list") < machine["events"].index("close-input")
 
 
-def test_an_agent_that_exits_on_its_input_closing_needs_no_signal():
-    events = []
-    process = FakeProcess(events, exits_on="input")
-    process.returncode = 0
-    end = ending(events, alive=set())
-    end.end(process, lambda: events.append("close-input"), RUN_AS)
-    assert "terminate" not in events
-    assert not any(isinstance(e, tuple) for e in events)
-    assert "kill-started-process" not in events
+def test_an_agent_that_exits_on_its_input_closing_needs_no_signal(machine):
+    machine["rows"] = [(999, 1, 999)]
+    assert end(machine, exits_on="input") == []
+    assert "terminate" not in machine["events"] and "kill-started-process" not in machine["events"]
 
 
-def test_survivors_of_a_wrapper_that_exited_are_still_killed_as_the_agents_user():
-    events, alive = [], {100, 101, 102, 103, 104}
-    process = FakeProcess(events, exits_on="terminate")
-    end = ending(events, alive)
-    end.end(process, lambda: events.append("close-input"), RUN_AS)
-    kills = [e for e in events if isinstance(e, tuple)]
+def test_survivors_of_a_wrapper_that_exited_are_still_killed_as_the_agents_user(machine):
+    kills = end(machine, exits_on="terminate")
     assert kills == [("kill-as", RUN_AS.prefix, (101, 102, 103, 104), (103, 104))]
-    assert "kill-started-process" not in events
+    assert "kill-started-process" not in machine["events"]
+
+
+def test_a_reused_process_id_is_left_alone():
+    found = [(101, 100, 100), (102, 101, 100), (103, 102, 103)]
+    now = [(101, 1, 100),          # orphaned agent, its group unchanged: still ours
+           (102, 101, 100),        # unchanged
+           (103, 1, 777)]          # the id now belongs to an unrelated process
+    assert still_ours(found, now, root=100) == [(101, 1, 100), (102, 101, 100)]
+
+
+def test_a_child_that_changed_its_group_is_kept_by_its_parent_chain():
+    found = [(101, 100, 100), (103, 101, 103)]
+    assert still_ours(found, [(101, 100, 100), (103, 101, 555)], root=100) == [(101, 100, 100), (103, 101, 555)]
 
 
 def test_the_tree_is_found_by_parent_links():

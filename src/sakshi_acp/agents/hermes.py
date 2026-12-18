@@ -3,6 +3,7 @@ model and the effort; prompt and tools live in its profile, and its tools run in
 
 from __future__ import annotations
 
+from ..permissions import ACP_KINDS
 from ..rpc import RpcError
 from ..types import FaultKind, Given
 from .base import AgentProfile
@@ -32,6 +33,10 @@ class Hermes(AgentProfile):
                 ("auto_memory", "memory", "per agent process, all context files and memory together")):
             if getattr(given, value) is not None:
                 raise self.refuse(label, where)
+        for entry in (*(given.allowed_tools or ()), *(given.denied_tools or ())):
+            if entry not in ACP_KINDS:
+                raise self.refuse(f"the tool name {entry!r} in a tool list",
+                                  "by ACP tool kind, which its permission requests carry and its tool lists take")
         return {}
 
     def fault_kind(self, error: RpcError) -> FaultKind:

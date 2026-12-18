@@ -12,6 +12,10 @@ REFUSED = [
     ("hermes", Given(system_prompt="Be brief."), "profile"),
     ("hermes", Given(tool_env={"A": "1"}), "gateway"),
     ("hermes", Given(skills=()), "profile"),
+    ("hermes", Given(denied_tools=("terminal",)), "ACP tool kind"),
+    ("hermes", Given(allowed_tools=("read", "write_file")), "ACP tool kind"),
+    ("claude", Given(denied_tools=("execute",)), "Claude's own tool names"),
+    ("claude", Given(allowed_tools=("Read", "edit")), "Claude's own tool names"),
 ]
 
 

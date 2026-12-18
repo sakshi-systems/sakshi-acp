@@ -3,6 +3,7 @@ options the adapter passes to Claude Code."""
 
 from __future__ import annotations
 
+from ..permissions import ACP_KINDS
 from ..rpc import RpcError
 from ..types import FaultKind, Given
 from .base import AgentProfile, text_content
@@ -21,6 +22,10 @@ class Claude(AgentProfile):
         return "bypassPermissions"
 
     def session_params(self, given: Given) -> dict:
+        for entry in (*(given.allowed_tools or ()), *(given.denied_tools or ())):
+            if entry in ACP_KINDS:
+                raise self.refuse(f"the ACP kind {entry!r} in a tool list",
+                                  "by Claude's own tool names, which its tool lists take")
         params: dict = {}
         if given.system_prompt is not None:
             mode = "override" if given.system_prompt_mode == "replace" else "append"
@@ -61,6 +66,11 @@ class Claude(AgentProfile):
             if kind in TRANSIENT_KINDS:
                 return "transient"
         return "other"
+
+    def resets_at(self, error: RpcError) -> str | None:
+        if error.code == -32003 and isinstance(error.data, dict):
+            return error.data.get("resetsAt")
+        return None
 
 
 CLAUDE = Claude()

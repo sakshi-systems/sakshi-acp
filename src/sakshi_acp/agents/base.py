@@ -29,6 +29,10 @@ class AgentProfile(ABC):
     def fault_kind(self, error: RpcError) -> FaultKind:
         """The kind of a failed turn, from the agent's raw error."""
 
+    def resets_at(self, error: RpcError) -> str | None:
+        """When a ``quota`` fault's limit resets, where the agent's error says."""
+        return None
+
     def refuse(self, value: str, where: str) -> Unsettable:
         return Unsettable(self.name, value, where)
 

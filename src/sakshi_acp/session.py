@@ -99,7 +99,7 @@ class Agent:
         self._ending.end(self.process, self.connection.close_input, self.run_as)
 
     def fault(self, error: RpcError, tool_calls: list[ToolCall]) -> Fault:
-        return Fault(self.profile.fault_kind(error), error.as_dict(), tool_calls, _resets_at(error.data))
+        return Fault(self.profile.fault_kind(error), error.as_dict(), tool_calls, self.profile.resets_at(error))
 
     def _on_request(self, method: str, params: dict) -> Any:
         if method == "session/request_permission":
@@ -211,7 +211,7 @@ class _Turn:
         call_id = update.get("toolCallId")
         if not call_id:
             return
-        name, kind = permissions.tool_identity(update)
+        name, kind = update.get("name"), update.get("kind")
         call = self._calls.get(call_id)
         if call is None:
             call = self._calls[call_id] = ToolCall(call_id, name, kind)
@@ -232,21 +232,3 @@ def _values(option: dict | None) -> list[str]:
     if not option:
         return []
     return [entry["value"] for entry in option.get("options") or [] if isinstance(entry, dict) and "value" in entry]
-
-
-def _resets_at(data: Any) -> Any:
-    """The first reset time anywhere in an error's data."""
-    if isinstance(data, dict):
-        for key in ("resetsAt", "resets_at", "resetAt"):
-            if key in data:
-                return data[key]
-        values = data.values()
-    elif isinstance(data, list):
-        values = data
-    else:
-        return None
-    for value in values:
-        found = _resets_at(value)
-        if found is not None:
-            return found
-    return None
