@@ -10,7 +10,7 @@ A dedicated user closes what the library cannot:
 
 - **Tools that outlive the agent.** A tool started late, or detached from the agent, still runs as the agent's user, which it cannot shed. Ending every process of that user reaches it, without any process tree.
 - **A process id reused by another process.** A user-wide end selects processes by their user at the moment the signal is sent, not by a process id read earlier, so it never reaches a process of another user that has taken over an old id.
-- **Proof that the work stopped.** After a user-wide end, the processes of that user still running are the evidence. The end can be asked for again until the caller is satisfied.
+- **Evidence that the work stopped.** A user-wide end reports what of that user still runs, which the caller reads to tell a process the end failed to kill from one started after it ([What ending does not reach](session.md#what-ending-does-not-reach)).
 - **What the agent can reach.** The agent and its tools read and write only what that user may. Files and credentials of the program that drives it stay out of reach.
 
 The library offers the user-wide end on the caller's request and never by itself, because only the caller knows whether a user is dedicated.
@@ -19,7 +19,7 @@ The library offers the user-wide end on the caller's request and never by itself
 
 A user-wide end ends every process of that user, whatever started it:
 
-- **The operating system's own per-user services.** macOS starts services of its own under any user that runs programs: preferences, trust, keychain and notification services among them. A user-wide end ends them too, and the system starts them again when they are next needed, so they may appear among the processes reported after it.
+- **The operating system's own per-user services.** macOS runs services of its own under any user that runs programs: preferences, trust, keychain and notification services among them. A user-wide end ends them too, and they may be among the processes reported after it.
 - **Any other program of that user.** A login session, a long-running service or a second agent under the same user ends with it.
 
 A user-wide end is therefore only safe for a user that runs nothing but the one agent.
