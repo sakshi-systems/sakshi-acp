@@ -35,6 +35,7 @@ def test_the_environment_crosses_a_prefix_that_resets_it(tmp_path, monkeypatch):
 
 def test_without_a_prefix_the_environment_is_laid_over_the_callers(tmp_path, monkeypatch):
     monkeypatch.setenv("FROM_CALLER", "kept")
+    monkeypatch.delenv("CODEX_CONFIG", raising=False)
     env = started(tmp_path, None, {"HERMES_IGNORE_RULES": "1"})
     assert env == {"CODEX_CONFIG": None, "HERMES_IGNORE_RULES": "1", "FROM_CALLER": "kept"}
 
