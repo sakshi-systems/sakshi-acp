@@ -12,13 +12,14 @@ import threading
 import time
 from concurrent.futures import Future
 from dataclasses import dataclass
-from typing import Callable, Mapping, Sequence
+from typing import Callable, Mapping, Sequence, TypeVar
 
 from .platforms import ProcessReaderProtocol, ProcessRecord
 from .types import AgentNotEnded, StartRefused
 
 LAUNCH_TIMEOUT = 5.0
 CLEANUP_TIMEOUT = 5.0
+_LaunchResult = TypeVar("_LaunchResult")
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,7 @@ class RunAs:
     prefix: tuple[str, ...]
     path: str
     start_dir: str
+    expected_uid: int | None = None
 
 
 def launch_argv(command: Sequence[str], run_as: RunAs | None, agent_env: Mapping[str, str] | None = None) -> list[str]:
@@ -63,22 +65,37 @@ def spawn(command: Sequence[str], run_as: RunAs | None, agent_env: Mapping[str, 
           launch: Future[subprocess.Popen]) -> subprocess.Popen:
     """Create and publish the handle together, outside the interruptible caller."""
     env = None if run_as is not None or not agent_env else {**os.environ, **_checked(agent_env)}
-    argv = launch_argv(command, run_as, agent_env)
+    return _spawn_argv(launch_argv(command, run_as, agent_env), launch=launch, env=env,
+                       text=True, bufsize=1, capture=lambda process: process)
 
+
+def _spawn_argv(argv: Sequence[str], *, launch: Future[_LaunchResult], env: Mapping[str, str] | None,
+                text: bool, bufsize: int, capture: Callable[[subprocess.Popen], _LaunchResult]) -> _LaunchResult:
     def create() -> None:
         if not launch.set_running_or_notify_cancel():
             return
         try:
             process = subprocess.Popen(
                 argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                text=True, bufsize=1, start_new_session=True, env=env)
+                text=text, bufsize=bufsize, start_new_session=True, env=env)
         except BaseException as exc:
             launch.set_exception(exc)
         else:
-            launch.set_result(process)
+            launch.set_result(capture(process))
 
     threading.Thread(target=create, name="acp-launch").start()
     return launch.result()
+
+
+def _recover_launch(launch: Future[_LaunchResult]) -> _LaunchResult | None:
+    """Cancel before creation or retain ownership until the worker publishes its result."""
+    while True:
+        try:
+            if launch.cancel() or launch.exception() is not None:
+                return None
+            return launch.result()
+        except KeyboardInterrupt:
+            continue
 
 
 def _checked(agent_env: Mapping[str, str] | None) -> dict[str, str]:

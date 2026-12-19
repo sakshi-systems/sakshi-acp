@@ -11,7 +11,7 @@ from typing import Any, Callable, Sequence
 from . import permissions
 from .agents import AgentProfile, profile
 from .platforms import ProcessRecord, process_reader
-from .processes import (LAUNCH_TIMEOUT, Ending, RunAs, acknowledge_launch, launch_record, spawn,
+from .processes import (LAUNCH_TIMEOUT, Ending, RunAs, _recover_launch, acknowledge_launch, launch_record, spawn,
                         stop_unverified_launch)
 from .rpc import Connection, ConnectionClosed, RpcError, StdoutClaim
 from .types import AgentNotEnded, Fault, Given, SakshiAcpError, StartRefused, ToolCall, TurnResult
@@ -73,15 +73,11 @@ class Agent:
             raise
 
     def _recover_launch(self) -> bool:
-        # Cancel before creation, or recover the worker's eventual child.
-        while True:
-            try:
-                if self._launch.cancel() or self._launch.exception() is not None:
-                    return False
-                self.process = self._launch.result()
-                return True
-            except KeyboardInterrupt:
-                continue
+        process = _recover_launch(self._launch)
+        if process is None:
+            return False
+        self.process = process
+        return True
 
     @property
     def process_record(self) -> ProcessRecord | None:
