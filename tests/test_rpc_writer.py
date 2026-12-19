@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager, suppress
 from functools import wraps
+import gc
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
+import weakref
 
 import pytest
 
@@ -211,7 +213,8 @@ class PipePeer:
     def cleanup(self):
         self.close_end(self.input)
         self.close_end(self.output)
-        threads = [self.connection._reader, *(worker.thread for worker in self.workers)]
+        threads = [self.connection._reader, self.connection._writer,
+                   *(worker.thread for worker in self.workers)]
         deadline = time.monotonic() + WAIT
         for thread in threads:
             thread.join(max(0, deadline - time.monotonic()))
@@ -428,3 +431,229 @@ def test_malformed_matched_error_releases_only_its_waiter():
     assert isinstance(matched_error, RpcError) and not isinstance(matched_error, ConnectionClosed)
     assert dispatch.error is None
     assert sibling_result == {"sibling": "ok"}
+
+
+@isolated
+def test_notification_completes_after_short_writes_and_backpressure(monkeypatch):
+    ready_again = threading.Event()
+    release = threading.Event()
+    make_poll = select.poll
+    write = os.write
+    offsets = []
+
+    class Poll:
+        def __init__(self):
+            self.poller = make_poll()
+
+        def register(self, fd, events):
+            self.poller.register(fd, events)
+
+        def poll(self, timeout):
+            events = self.poller.poll(timeout)
+            if events and len(offsets) == 2:
+                ready_again.set()
+                assert release.wait(WAIT)
+            return events
+
+    def short_write(fd, data):
+        offsets.append(len(data))
+        if len(offsets) == 2:
+            raise BlockingIOError
+        return write(fd, data[:7])
+
+    monkeypatch.setattr(select, "poll", Poll)
+    monkeypatch.setattr(os, "write", short_write)
+    with pipe_peer() as peer:
+        notification = peer.run(lambda: peer.connection.notify("client/short", {"text": "α"}))
+        try:
+            assert ready_again.wait(WAIT)
+            assert not notification.done.is_set()
+        finally:
+            release.set()
+        assert peer.frame() == {"jsonrpc": "2.0", "method": "client/short", "params": {"text": "α"}}
+        assert notification.result() is None
+        assert offsets[0] - 7 == offsets[1] == offsets[2]
+        assert offsets[-1] <= 7
+
+
+@isolated
+def test_stale_readiness_cannot_write_to_a_reused_descriptor(monkeypatch):
+    polled = threading.Event()
+    release = threading.Event()
+    make_poll = select.poll
+
+    class Poll:
+        def __init__(self):
+            self.poller = make_poll()
+
+        def register(self, fd, events):
+            self.poller.register(fd, events)
+
+        def poll(self, timeout):
+            events = self.poller.poll(timeout)
+            if events:
+                polled.set()
+                assert release.wait(WAIT)
+            return events
+
+    monkeypatch.setattr(select, "poll", Poll)
+    with pipe_peer() as peer:
+        connection = peer.connection
+        fd = connection.process.stdin.fileno()
+        with ExitStack() as replacement:
+            read, write = os.pipe()
+            replacement.callback(os.close, read)
+            replacement.callback(os.close, write)
+            os.set_blocking(read, False)
+            try:
+                notification = peer.run(lambda: connection.notify("client/stale", {}))
+                assert polled.wait(WAIT)
+                peer.run(connection.close_input).result()
+                assert_closed(outcomes_before_release(notification))
+                assert peer.drain_to_eof() == b""
+                os.dup2(write, fd)
+                replacement.callback(os.close, fd)
+            finally:
+                release.set()
+                connection._writer.join(WAIT)
+            assert not connection._writer.is_alive()
+            with pytest.raises(BlockingIOError):
+                os.read(read, 1)
+
+
+@isolated
+def test_zero_write_fails_notification_and_pending_request(monkeypatch):
+    with pipe_peer() as peer:
+        request, _ = peer.sent_request("client/pending")
+        monkeypatch.setattr(os, "write", lambda fd, data: 0)
+        notification = peer.run(lambda: peer.connection.notify("client/zero-write", {}))
+        assert_closed(outcomes_before_release(notification, request))
+        assert peer.drain_to_eof() == b""
+        assert not peer.connection.process.stdout.closed
+
+
+@isolated
+def test_failed_encoding_and_admission_leave_no_pending_requests_or_bytes(monkeypatch):
+    with pipe_peer() as peer:
+        connection = peer.connection
+        with pytest.raises(TypeError):
+            connection.request("client/unserializable", {"object": object()})
+        with monkeypatch.context() as patch:
+            def fail():
+                raise RuntimeError("admission interrupted")
+
+            patch.setattr(connection._ready, "notify", fail)
+            with pytest.raises(RuntimeError, match="admission interrupted"):
+                connection.request("client/unadmitted", {})
+        with connection._lock:
+            assert not connection._pending
+            assert not connection._outgoing
+        sibling, sibling_id = peer.sent_request("client/sibling")
+        peer.send(id=sibling_id, result="ok")
+        assert sibling.result() == "ok"
+
+
+@isolated
+def test_response_ids_and_outcomes_are_validated_independently():
+    marker = threading.Event()
+    with pipe_peer(on_notification=lambda method, params: marker.set()) as peer:
+        zero, zero_id = peer.sent_request("client/null")
+        one, one_id = peer.sent_request("client/raw-error")
+        assert (zero_id, one_id) == (0, 1)
+        for malformed_id in (None, False, True, 0.0, 1.0, "0", [], {}):
+            peer.send(id=malformed_id, result="wrong waiter")
+        peer.send(method="peer/marker")
+        assert marker.wait(WAIT)
+        assert not zero.done.is_set() and not one.done.is_set()
+
+        for malformed in ({"error": None}, {"error": {"code": True, "message": "bad"}},
+                          {"error": {"code": -1, "message": []}}, {"error": {}},
+                          {"result": None, "error": {"code": -1, "message": "conflict"}}, {}):
+            request, request_id = peer.sent_request("client/malformed")
+            peer.send(id=request_id, **malformed)
+            with pytest.raises(RpcError) as error:
+                request.result()
+            assert not isinstance(error.value, ConnectionClosed)
+
+        raw = {"code": -123, "message": "agent error", "data": [1, {"detail": "raw"}]}
+        peer.send(id=one_id, error=raw)
+        peer.send(id=zero_id, result=None)
+        with pytest.raises(RpcError) as error:
+            one.result()
+        assert error.value.as_dict() == raw
+        assert zero.result() is None
+
+
+@isolated
+def test_close_wins_during_response_validation(monkeypatch):
+    validating = threading.Event()
+    release = threading.Event()
+    from_wire = RpcError.from_wire
+
+    def validate(error):
+        validating.set()
+        assert release.wait(WAIT)
+        return from_wire(error)
+
+    monkeypatch.setattr(RpcError, "from_wire", validate)
+    with pipe_peer() as peer:
+        request, request_id = peer.sent_request("client/validating")
+        peer.send(id=request_id, error={"code": -1, "message": "agent error"})
+        try:
+            assert validating.wait(WAIT)
+            peer.run(peer.connection.close_input).result()
+            assert_closed(outcomes_before_release(request))
+        finally:
+            release.set()
+
+
+@isolated
+def test_delayed_direct_reader_closes_stdout_after_input_close(monkeypatch):
+    release = threading.Event()
+    read = Connection._read
+
+    def delayed_read(connection):
+        assert release.wait(WAIT)
+        read(connection)
+
+    monkeypatch.setattr(Connection, "_read", delayed_read)
+    with pipe_peer() as peer:
+        connection = peer.connection
+        try:
+            peer.run(connection.close_input).result()
+        finally:
+            release.set()
+        connection._reader.join(WAIT)
+        assert not connection._reader.is_alive()
+        assert connection.process.stdout.closed
+
+
+@isolated
+def test_idle_writer_releases_completed_frame(monkeypatch):
+    idle = threading.Event()
+    frames = []
+    make_frame = rpc._Frame
+
+    def track_frame(data):
+        frame = make_frame(data)
+        frames.append(weakref.ref(frame))
+        return frame
+
+    monkeypatch.setattr(rpc, "_Frame", track_frame)
+    with pipe_peer() as peer:
+        connection = peer.connection
+        wait_for = connection._ready.wait_for
+
+        def observe_idle(predicate):
+            if frames and not connection._outgoing:
+                idle.set()
+            return wait_for(predicate)
+
+        monkeypatch.setattr(connection._ready, "wait_for", observe_idle)
+        notification = peer.run(lambda: connection.notify("client/complete", {}))
+        assert peer.frame()["method"] == "client/complete"
+        assert notification.result() is None
+        assert idle.wait(WAIT)
+        frame, = frames
+        gc.collect()
+        assert frame() is None

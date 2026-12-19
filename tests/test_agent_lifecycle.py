@@ -4,6 +4,7 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
@@ -689,7 +690,7 @@ def test_interrupted_acknowledgment_uses_recorded_cleanup(launch, monkeypatch):
 def test_connection_construction_error_is_propagated_unchanged(launch, monkeypatch):
     error = RpcError(-1, "connection construction failed")
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise error
 
     monkeypatch.setattr(session, "Connection", fail)
@@ -912,29 +913,44 @@ def test_interrupt_at_reader_start_has_one_stdout_owner(launch, monkeypatch, rea
 def test_reader_wakes_pending_request_before_closing_stdout(launch):
     from sakshi_acp.rpc import ConnectionClosed
 
-    sent = threading.Event()
+    eof = threading.Event()
     closing = threading.Event()
     release = threading.Event()
 
     class Output:
         def __iter__(self):
-            sent.wait(WAIT)
+            assert eof.wait(WAIT)
             return iter(())
 
         def close(self):
             closing.set()
             release.wait(WAIT)
 
-    process = SimpleNamespace(stdout=Output(), stdin=SimpleNamespace(write=lambda line: None, flush=sent.set))
-    connection = Connection(process, None, None)
-    waiter = launch.run(lambda: connection.request("initialize", {}))
-    try:
-        assert closing.wait(WAIT)
-        waiter.thread.join(2)
-        assert isinstance(waiter.error, ConnectionClosed)
-    finally:
-        release.set()
-        connection._reader.join(WAIT)
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb", buffering=0) as wire, os.fdopen(write_fd, "w") as stdin:
+        process = SimpleNamespace(stdout=Output(), stdin=stdin)
+        connection = Connection(process, None, None)
+        try:
+            waiter = launch.run(lambda: connection.request("initialize", {}))
+            sent = bytearray()
+            deadline = time.monotonic() + WAIT
+            while not sent.endswith(b"\n"):
+                assert select.select([wire], [], [], max(0, deadline - time.monotonic()))[0]
+                chunk = wire.read(4096)
+                assert chunk and time.monotonic() < deadline
+                sent.extend(chunk)
+            assert json.loads(sent)["method"] == "initialize"
+            eof.set()
+            assert closing.wait(WAIT)
+            waiter.thread.join(2)
+            assert not waiter.thread.is_alive()
+            assert isinstance(waiter.error, ConnectionClosed)
+        finally:
+            eof.set()
+            release.set()
+            connection._reader.join(WAIT)
+            connection._writer.join(WAIT)
+            assert not connection._reader.is_alive() and not connection._writer.is_alive()
 
 
 @pytest.mark.parametrize("method", ["exception", "result"])
@@ -1034,3 +1050,107 @@ def test_cleanup_retries_stdout_close_without_admitting_a_delayed_reader(launch,
             thread.join(WAIT)
         if streams:
             launch.process.stdout = streams[0]
+
+
+@pytest.mark.parametrize("worker_name, entry", [("acp-writer", "_write"), ("acp-reader", "_read")])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_worker_start_failure_ends_owned_connection(launch, monkeypatch, worker_name, entry, interrupted):
+    error = KeyboardInterrupt("worker startup interrupted") if interrupted else RuntimeError("worker startup failed")
+    release = threading.Event()
+    threads = []
+    connections = []
+    original_start = threading.Thread.start
+    original_entry = getattr(Connection, entry)
+    start_workers = Connection._start_workers
+
+    def start(connection):
+        connections.append(connection)
+        start_workers(connection)
+
+    def delayed_entry(connection):
+        assert release.wait(WAIT)
+        original_entry(connection)
+
+    def start_thread(thread):
+        if thread.name == worker_name:
+            if interrupted:
+                original_start(thread)
+                threads.append(thread)
+            raise error
+        original_start(thread)
+        if thread.name in ("acp-writer", "acp-reader"):
+            threads.append(thread)
+
+    monkeypatch.setattr(Connection, "_start_workers", start)
+    monkeypatch.setattr(Connection, entry, delayed_entry)
+    monkeypatch.setattr(threading.Thread, "start", start_thread)
+    try:
+        failed = launch.start(launch.scripted_command()).join()
+        assert failed.error is error
+        connection, = connections
+        assert connection.closed
+        assert launch.process.returncode is not None
+        assert launch.process.stdin.closed and launch.process.stdout.closed
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(WAIT)
+            assert not thread.is_alive()
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_interrupted_connection_handoff_cleans_up_before_workers_start(launch, monkeypatch, published):
+    interrupt = KeyboardInterrupt("connection handoff interrupted")
+    connections = []
+    original = session.Agent.__setattr__
+
+    def set_attribute(agent, name, value):
+        if name != "connection":
+            return original(agent, name, value)
+        connections.append(value)
+        if published:
+            original(agent, name, value)
+        raise interrupt
+
+    monkeypatch.setattr(session.Agent, "__setattr__", set_attribute)
+    failed = launch.start(launch.scripted_command()).join()
+    assert failed.error is interrupt
+    connection, = connections
+    assert connection.closed == published
+    assert connection._reader.ident is None and connection._writer.ident is None
+    assert launch.process.returncode is not None
+    assert launch.process.stdin.closed and launch.process.stdout.closed
+
+
+def test_startup_cleanup_retries_interrupted_input_close(launch, monkeypatch):
+    startup_error = RuntimeError("writer startup failed")
+    close_interrupt = KeyboardInterrupt("stdin close interrupted")
+    original_start = threading.Thread.start
+    attempts = []
+
+    def start_thread(thread):
+        if thread.name != "acp-writer":
+            return original_start(thread)
+        stdin = launch.process.stdin
+        close = stdin.close
+
+        def interrupt_once():
+            attempts.append(None)
+            if len(attempts) == 1:
+                raise close_interrupt
+            close()
+
+        monkeypatch.setattr(stdin, "close", interrupt_once)
+        raise startup_error
+
+    monkeypatch.setattr(threading.Thread, "start", start_thread)
+    failed = launch.start(launch.scripted_command()).join()
+    assert isinstance(failed.error, sakshi_acp.AgentNotEnded)
+    assert failed.error.__cause__ is startup_error
+    assert "stdin close interrupted" in str(failed.error)
+    assert not launch.process.stdin.closed
+
+    failed.error.close()
+    assert len(attempts) == 2
+    assert launch.process.returncode is not None
+    assert launch.process.stdin.closed and launch.process.stdout.closed

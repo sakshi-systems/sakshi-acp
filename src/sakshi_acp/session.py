@@ -54,7 +54,8 @@ class Agent:
             if deadline is not None:
                 acknowledge_launch(self.process, deadline)
             self.connection = Connection(self.process, self._on_request, self._on_notification,
-                                         self._stdout_claim)
+                                         self._stdout_claim, start_workers=False)
+            self.connection._start_workers()
             initializing = True
             self.info = self.connection.request("initialize", {
                 "protocolVersion": PROTOCOL_VERSION,
@@ -145,7 +146,7 @@ class Agent:
                 close_input = self.process.stdin.close if connection is None else connection.close_input
                 self._ending.end(self.process, close_input, self.run_as, self._process_reader,
                                  self._process_record, retry=self.close)
-                if connection is None and self._stdout_claim.claim_for_cleanup():
+                if self._stdout_claim.claim_for_cleanup():
                     try:
                         self.process.stdout.close()
                     except Exception as exc:
