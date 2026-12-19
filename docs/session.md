@@ -16,15 +16,17 @@ The agent assigns the session an id, and the library reports it when the session
 
 The library starts each agent by its usual command. A caller whose adapter is installed at a pinned path gives that command instead.
 
-As soon as it launches a process, the library takes responsibility for cleaning it up. It records the agent’s identity before opening ACP. A [run-as prefix](another-user.md#getting-the-prefix-right) must let the library verify that identity before the agent command runs.
+The library records the process handle when it starts the agent, then records the agent’s identity before opening ACP. A [run-as prefix](another-user.md#getting-the-prefix-right) must let the library verify that identity before the agent command runs.
 
-If identification, connection setup or the opening request fails, even through the caller’s own interrupt, the library cleans up the launch as under [Ending](#ending). After successful cleanup, a refusal of the opening request reaches the caller as `StartRefused` and other failures propagate unchanged. If cleanup fails, the caller receives `AgentNotEnded` with the original start failure as its cause. Call `close()` on that exception to retry cleanup when no agent handle was returned.
+**Interrupts.** If a library call is interrupted, close the `Agent` you hold. [Closing](#ending) uses whatever the library has recorded. During startup an interrupt can fall between the operating system creating the process and the library storing its handle, including the instant between `Popen` returning and assignment. The library cannot clean up a process for which it has no handle.
+
+If startup fails or is interrupted, the library calls `close()` with the state it has. After successful cleanup, a refusal of the opening request reaches the caller as `StartRefused` and other failures propagate unchanged. If cleanup fails, the caller receives `AgentNotEnded` with the original start failure as its cause. Call `close()` on that exception to retry cleanup when no agent handle was returned.
 
 This applies to launching the agent. A failure to open or configure a later session on a running agent leaves the agent and its other sessions in the caller’s hands.
 
 ## A turn
 
-Each connection accepts one outstanding prompt per session ID. A competing prompt for that ID is refused even through another handle. While a prompt is outstanding, the handle that started it receives the session’s updates and supplies the tool policy for permission requests. Its turn retains the streamed text and tool calls. If the caller stops waiting because of an interrupt after the library accepts a prompt, the turn remains outstanding until the connection accepts its reply or fails. An interrupt alone sends no cancellation.
+Each connection accepts one outstanding prompt per session ID. A competing prompt for that ID is refused even through another handle. While a prompt is outstanding, the handle that started it receives the session’s updates and supplies the tool policy for permission requests. Its turn retains the streamed text and tool calls. For an interrupted call, follow [Starting](#starting).
 
 When the turn ends, the caller receives:
 
@@ -45,11 +47,9 @@ The same process continues a session turn after turn. Another process, later, lo
 
 Each agent permits one owner per exact session ID. IDs are nonempty strings. The library compares them as supplied and cannot detect aliases that an agent resolves internally. A load reserves the ID before sending its request. A new session claims its returned ID as the library accepts the successful reply, before waking the caller. The library refuses an invalid or busy load ID locally. An invalid or colliding ID in a new-session reply fails that start before configuration. Existing owners keep their registrations.
 
-During replay and configuration, the handle being set up receives its updates and supplies its [permission policy](given-context.md#enforcing-a-deny-list). The handle becomes live when configuration succeeds. Failed setup releases only its own reservation.
+During replay and configuration, the handle being set up receives its updates and supplies its [permission policy](given-context.md#enforcing-a-deny-list). The handle becomes live when configuration succeeds. An ordinary setup failure releases only that attempt’s reservation.
 
-If the caller is interrupted while a load or configuration request is outstanding, the library detaches that handle and keeps the ID busy until the request receives a reply or the connection ends. A callback already selected can finish. No further callbacks are selected for that handle. A late reply releases the reservation without resuming setup. An interrupted new-session request with no returned ID reserves nothing. Its late reply cannot install a handle.
-
-For a missing, invalid, unknown or detached ID the library drops updates and grants no permission. It prefers a one-time rejection, then a standing rejection, then a cancelled answer if neither is offered. A cancelled answer gives no assurance that the remote tool stopped. If detachment wins before an approval enters the outgoing queue, the library refuses the request. An answer already queued cannot be recalled.
+For a missing, invalid or unknown ID the library drops updates and grants no permission. It prefers a one-time rejection, then a standing rejection, then a cancelled answer if neither is offered. A cancelled answer gives no assurance that the remote tool stopped.
 
 ## Cancelling
 
