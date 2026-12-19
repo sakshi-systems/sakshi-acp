@@ -46,7 +46,7 @@ Sessions that need different tools, environments or sources run in **one agent p
 
 ## Hermes Agent
 
-Hermes takes only a working directory, MCP servers and its model and effort per session.
+Hermes takes a working directory, MCP servers, model and effort per session. The client can also [deny editor approvals](#enforcing-a-deny-list) for that session.
 
 | What | Where | How |
 |---|---|---|
@@ -65,15 +65,9 @@ Sessions that need different prompts or tools use **one Hermes profile per disti
 A session can carry a deny list of tools, and an allowed list. What an entry names depends on the harness, since each list is enforced where that harness can enforce it:
 
 - **On Claude**, the lists take Claude's own tool names, such as `Bash` or `Read`. An ACP tool kind in a Claude list is refused at the start, because Claude would not apply it.
-- **On Hermes**, the lists take ACP tool kinds, such as `execute` or `edit`, matched against the kind each permission request carries. A tool name in a Hermes list is refused at the start. Under either list, a request that carries no kind is refused.
+- **On Codex**, tool switches apply per agent process. The library refuses either list per session.
+- **On Hermes**, the only supported denied entry is `edit`. Repeating it is allowed. An empty deny list denies no named kind. The library refuses every allowed list, including an empty one, and every other denied entry before asking Hermes to start or load a session. The refusal points to the [profile’s toolsets](#hermes-agent).
 
-The library enforces the lists in one of two ways, depending on the harness:
+Claude enforces its native tool lists. Hermes delegates editor approvals to the client in `default` mode, which the library selects whenever a deny list is supplied. With no list it selects `dont_ask`, which can still ask about sensitive paths. Denying `edit` refuses editor approvals of that kind. Commands and other tools can still change files. Hermes can request approval for commands its detector flags, while unflagged commands can run without asking. A clarification can also arrive as a permission request.
 
-- **Where the harness has a native option, the library uses it.** Claude takes a denied-tools list per session. A denied tool is unavailable to the model, which is told so if it tries the tool. Codex's tool switches apply per agent process.
-- **Where the harness asks before acting, the library's answer enforces it.** Hermes asks for permission before running any command. The library approves a request only for an allowed tool and refuses the rest.
-
-A session runs **unattended**:
-
-- each agent runs in its least-asking mode that still leaves the deny list enforceable. Hermes's least-asking mode does not ask before file edits, so a Hermes session with a tool list runs in its default mode, which asks before edits too. This was seen on 2026-12-18: with `edit` denied, Hermes asked before writing a file, the library refused, and the file was not written;
-- every permission request the agent sends is answered from the session's tool list;
-- no turn waits for a person.
+A supplied list, even an empty one, makes the library refuse a permission request whose kind is missing, empty or anything other than a string. With no list, a known owner can still approve a request without a kind. The library answers requests unattended according to [session ownership](session.md#continuing-and-loading).

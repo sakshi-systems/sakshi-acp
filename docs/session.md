@@ -24,7 +24,7 @@ This applies to launching the agent. A failure to open or configure a later sess
 
 ## A turn
 
-Each connection accepts one outstanding prompt per session ID. A competing prompt for that ID is refused even through another handle. While a prompt is outstanding, the handle that started it receives the session’s updates and supplies the tool policy for permission requests. Its turn retains the streamed text and tool calls even if another handle is registered for that ID. If the caller stops waiting because of an interrupt after the library accepts a prompt, the turn remains outstanding until the connection accepts its reply or fails. An interrupt alone sends no cancellation.
+Each connection accepts one outstanding prompt per session ID. A competing prompt for that ID is refused even through another handle. While a prompt is outstanding, the handle that started it receives the session’s updates and supplies the tool policy for permission requests. Its turn retains the streamed text and tool calls. If the caller stops waiting because of an interrupt after the library accepts a prompt, the turn remains outstanding until the connection accepts its reply or fails. An interrupt alone sends no cancellation.
 
 When the turn ends, the caller receives:
 
@@ -42,6 +42,14 @@ A turn that fails after admission raises a [fault](faults.md). A malformed respo
 ## Continuing and loading
 
 The same process continues a session turn after turn. Another process, later, loads the session by its id and the same working directory, and continues where it stopped. The agent replays its history, and the next turn sees everything before it. The replayed history reaches the caller as updates, through the same update stream a running turn uses. Loading an id the agent does not know is a fault, never a silent new session.
+
+Each agent permits one owner per exact session ID. IDs are nonempty strings. The library compares them as supplied and cannot detect aliases that an agent resolves internally. A load reserves the ID before sending its request. A new session claims its returned ID as the library accepts the successful reply, before waking the caller. The library refuses an invalid or busy load ID locally. An invalid or colliding ID in a new-session reply fails that start before configuration. Existing owners keep their registrations.
+
+During replay and configuration, the handle being set up receives its updates and supplies its [permission policy](given-context.md#enforcing-a-deny-list). The handle becomes live when configuration succeeds. Failed setup releases only its own reservation.
+
+If the caller is interrupted while a load or configuration request is outstanding, the library detaches that handle and keeps the ID busy until the request receives a reply or the connection ends. A callback already selected can finish. No further callbacks are selected for that handle. A late reply releases the reservation without resuming setup. An interrupted new-session request with no returned ID reserves nothing. Its late reply cannot install a handle.
+
+For a missing, invalid, unknown or detached ID the library drops updates and grants no permission. It prefers a one-time rejection, then a standing rejection, then a cancelled answer if neither is offered. A cancelled answer gives no assurance that the remote tool stopped. If detachment wins before an approval enters the outgoing queue, the library refuses the request. An answer already queued cannot be recalled.
 
 ## Cancelling
 

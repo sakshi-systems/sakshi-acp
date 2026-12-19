@@ -14,7 +14,7 @@ One Python client for three coding agents over the [Agent Client Protocol](https
 - Returns each turn's answer, stop reason, token usage and, where the agent sends it, subscription quota.
 - Continues a session, loads it by id from another process, and lets the caller [request cancellation](docs/session.md#cancelling) of its current prompt.
 - Sets a session's system prompt, tools, environment and loaded sources where each agent allows, and refuses to start a session whose value its agent cannot set per session.
-- Answers every permission request from the session's tool list, so turns run unattended.
+- Answers permission requests unattended using the owning session’s tool policy and [refuses requests without an owner](docs/session.md#continuing-and-loading).
 - Reports every failed turn as `quota`, `transient` or `other`, with the raw error and the tool calls already made.
 - Runs the agent as another OS user through a caller-given prefix, ends the agent process it started and proves it ended, and on explicit request attempts to stop a dedicated account’s processes and [reports what remains visible](docs/session.md#ending-a-dedicated-users-processes).
 
