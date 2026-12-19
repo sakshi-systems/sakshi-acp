@@ -91,7 +91,7 @@ class Agent:
                     on_update: UpdateHandler | None = None) -> Session:
         """Start a session in ``cwd``. A value of ``given`` the agent cannot set per session is refused
         before the agent is asked; a refusal by the agent raises ``StartRefused``."""
-        self.connection._check_request_thread()
+        self.connection.check_request_thread()
         params = self.profile.session_params(given)
         try:
             result = self.connection.request(
@@ -107,7 +107,7 @@ class Agent:
                      on_update: UpdateHandler | None = None) -> Session:
         """Load a session by its id in the same working directory it was started in. An id the agent
         does not know is a ``Fault``."""
-        self.connection._check_request_thread()
+        self.connection.check_request_thread()
         params = self.profile.session_params(given)
         session = Session(self, session_id, given, on_update)
         self._sessions[session_id] = session
@@ -155,9 +155,9 @@ class Agent:
     def _on_request(self, method: str, params: dict) -> Any:
         if method == "session/request_permission":
             session_id = params.get("sessionId")
-            with self.connection._active_prompt(session_id) as pending:
-                if pending is not None:
-                    given = cast(_Turn, pending.owner).given
+            with self.connection.active_prompt(session_id) as owner:
+                if owner is not None:
+                    given = cast(_Turn, owner).given
                 else:
                     session = self._sessions.get(session_id)
                     given = session.given if session else Given()
@@ -170,9 +170,9 @@ class Agent:
         elif method == "session/update":
             session_id = params.get("sessionId")
             update = params.get("update") or {}
-            with self.connection._active_prompt(session_id) as pending:
-                if pending is not None:
-                    turn = cast(_Turn, pending.owner)
+            with self.connection.active_prompt(session_id) as owner:
+                if owner is not None:
+                    turn = cast(_Turn, owner)
                     turn.record(update)
                     session = turn.session
                 else:
@@ -196,7 +196,7 @@ class Session:
         """Run one turn and wait for it to end, without a bound of the library's own. A failed turn
         raises ``Fault``."""
         connection = self.agent.connection
-        connection._check_request_thread()
+        connection.check_request_thread()
         turn = _Turn(self)
         try:
             result = connection.request(
@@ -213,12 +213,10 @@ class Session:
                           cost=turn.cost)
 
     def cancel(self) -> None:
-        """Send an immediate cancellation for this handle's pending prompt, if any."""
-        connection = self.agent.connection
-        with connection._active_prompt(self.id) as target:
-            if target is None or cast(_Turn, target.owner).session is not self:
-                return
-        connection._cancel_prompt(target)
+        """Queue cancellation for this handle's pending prompt and return without waiting.
+        Raise ``CancelNotSent`` if the connection has failed or closed.
+        """
+        self.agent.connection.cancel_prompt(self.id, lambda owner: cast(_Turn, owner).session is self)
 
     def _configure(self, result: dict, model: str, effort: str) -> None:
         options = {option.get("id"): option for option in result.get("configOptions") or []}

@@ -14,7 +14,7 @@ class SakshiAcpError(Exception):
 
 
 class CancelNotSent(SakshiAcpError):
-    """The cancellation could not be sent immediately as a complete notification."""
+    """The connection failed or closed before cancellation could be queued."""
 
 
 @dataclass

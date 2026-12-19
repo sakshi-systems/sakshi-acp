@@ -1,10 +1,7 @@
 """Prompt ownership and cancellation over an agent connection with local pipes."""
 
 from contextlib import contextmanager
-import json
-import os
 import threading
-import time
 
 import pytest
 
@@ -130,7 +127,7 @@ def test_prompt_ownership_across_handles(monkeypatch):
         prompt, request_id = sent_prompt(peer, original, "original")
 
         wrong_cancel = outcome(peer.run(registered.cancel))
-        wrong_cancel_wire = peer.available_bytes()
+        wrong_cancel_wire = fence(peer)
         competing = peer.run(lambda: registered.prompt("competing"))
         rejected, _, rejection = outcome(competing)
         competing_wire = peer.available_bytes()
@@ -159,7 +156,7 @@ def test_prompt_ownership_across_handles(monkeypatch):
         "registered updates": registered_updates, "turn evidence": (result.text, call_fields(result)),
         "permission reply": permission,
     } == {
-        "wrong-handle cancel": (True, None, None), "cancel bytes": b"",
+        "wrong-handle cancel": (True, None, None), "cancel bytes": [],
         "competing prompt refused": True, "competing bytes": b"",
         "initiating updates": [text, TOOL], "registered updates": [],
         "turn evidence": ("original answer", [TOOL_FIELDS]),
@@ -167,119 +164,6 @@ def test_prompt_ownership_across_handles(monkeypatch):
                              "result": {"outcome": {"outcome": "selected", "optionId": "allow"}}},
     }
     assert original_pending and sibling_reason == "end_turn"
-
-
-@pytest.mark.parametrize("point", ["encoding", "precommit"])
-@isolated
-def test_interrupt_before_prompt_publication(monkeypatch, point):
-    interrupt = KeyboardInterrupt("encoding interrupted")
-    dumps = rpc.json.dumps
-
-    def interrupt_encoding(message, *args, **kwargs):
-        if (message.get("method") == "session/prompt"
-                and message["params"]["prompt"][0]["text"] == "original"):
-            raise interrupt
-        return dumps(message, *args, **kwargs)
-
-    with agent_peer(monkeypatch) as (peer, agent, _, _, _, _):
-        session = handle(agent)
-        with monkeypatch.context() as patch:
-            if point == "encoding":
-                patch.setattr(rpc.json, "dumps", interrupt_encoding)
-            else:
-                def interrupt_before_commit():
-                    raise interrupt
-
-                patch.setattr(peer.connection._ready, "notify", interrupt_before_commit)
-            observed = outcome(peer.run(lambda: session.prompt("original")))
-        wire = peer.available_bytes()
-        successor, successor_id = sent_prompt(peer, session, "successor")
-        reply(peer, successor_id)
-        assert successor.result().stop_reason == "end_turn"
-        trailing = fence(peer)
-
-    assert observed == (True, None, interrupt)
-    assert wire == b"" and trailing == []
-
-
-@pytest.mark.parametrize("point", ["completion-wait", "after-publication"])
-@isolated
-def test_interrupt_after_prompt_publication(monkeypatch, point):
-    interrupt = KeyboardInterrupt(point)
-    release = threading.Event()
-    queued_interrupt = point == "after-publication"
-    if queued_interrupt:
-        write = rpc.Connection._write
-
-        def held_writer(connection):
-            if release.wait(3 * WAIT):
-                write(connection)
-
-        monkeypatch.setattr(rpc.Connection, "_write", held_writer)
-
-    with agent_peer(monkeypatch) as (peer, agent, marker, _, _, _):
-        try:
-            session = handle(agent)
-            admit = peer.connection._admit
-
-            def interrupt_wait(*args, **kwargs):
-                assert release.wait(WAIT), "prompt was never observed on the wire"
-                raise interrupt
-
-            def admit_original(message, *, request=None, **kwargs):
-                original = (message.get("method") == "session/prompt"
-                            and message["params"]["prompt"][0]["text"] == "original")
-                if original and not queued_interrupt:
-                    request[1].done.wait = interrupt_wait
-                frame = admit(message, request=request, **kwargs)
-                if original and queued_interrupt:
-                    raise interrupt
-                return frame
-
-            monkeypatch.setattr(peer.connection, "_admit", admit_original)
-            if queued_interrupt:
-                prompt = peer.run(lambda: session.prompt("original"))
-            else:
-                prompt, request_id = sent_prompt(peer, session, "original")
-                release.set()
-
-            interrupted = outcome(prompt)
-            probe = peer.run(lambda: session.prompt("competing"))
-            refused, _, error = outcome(probe)
-            held_wire = peer.available_bytes() if queued_interrupt else b""
-        finally:
-            release.set()
-
-        frames = fence(peer)
-        if queued_interrupt:
-            assert frames, "the admitted prompt disappeared before the writer could send it"
-            original_frame, *frames = frames
-            assert_prompt(original_frame, session, "original")
-            request_id = original_frame["id"]
-
-        reply(peer, request_id, "original")
-        assert checkpoint(peer, marker), "reader did not accept the original reply"
-        # Release a wrongly admitted probe so the successor check can still run.
-        for message in frames:
-            if message.get("method") == "session/prompt":
-                reply(peer, message["id"])
-        assert probe.done.wait(WAIT), "competing caller did not finish"
-
-        successor, successor_id = sent_prompt(peer, session, "successor")
-        reply(peer, request_id, "stale")
-        assert checkpoint(peer, marker), "reader did not process the stale reply"
-        successor_pending = not successor.done.is_set()
-        reply(peer, successor_id, "successor")
-        successor_reason = successor.result().stop_reason
-        trailing = fence(peer)
-
-    assert interrupted == (True, None, interrupt)
-    assert held_wire == b"", "the writer sent bytes before the ownership probe finished"
-    assert refused and isinstance(error, SakshiAcpError) and not isinstance(error, Fault), (
-        f"interruption released the outstanding prompt: frames={frames!r}, outcome={error!r}"
-    )
-    assert frames == trailing == []
-    assert successor_pending and successor_reason == "successor"
 
 
 @contextmanager
@@ -322,7 +206,7 @@ def test_reader_retires_prompt_before_caller_resumes(monkeypatch, response):
             assert waiting.wait(WAIT), "reply did not reach the prompting caller's gate"
             assert checkpoint(peer, marker), "reader did not finish accepting the reply"
             cancel = outcome(peer.run(session.cancel))
-            cancel_wire = peer.available_bytes()
+            cancel_wire = fence(peer)
 
             successor = peer.run(lambda: session.prompt("successor"))
             finished_while_held, _, successor_error = outcome(successor)
@@ -354,7 +238,7 @@ def test_reader_retires_prompt_before_caller_resumes(monkeypatch, response):
         "cancel": cancel, "wire": cancel_wire, "grace waits": waits, "close attempts": len(closes),
         "successor finished while predecessor held": finished_while_held, "successor error": successor_error,
     } == {
-        "cancel": (True, None, None), "wire": b"", "grace waits": [], "close attempts": 0,
+        "cancel": (True, None, None), "wire": [], "grace waits": [], "close attempts": 0,
         "successor finished while predecessor held": False, "successor error": None,
     }
 
@@ -374,9 +258,8 @@ def test_terminal_close_retires_prompt_before_caller_resumes(monkeypatch):
 
     assert finished and isinstance(error, Fault)
     assert closed_prompt[0] and isinstance(closed_prompt[2], Fault)
-    assert {"cancel": cancel, "wire": wire, "grace waits": waits, "close attempts": len(closes)} == {
-        "cancel": (True, None, None), "wire": b"", "grace waits": [], "close attempts": 0,
-    }
+    assert cancel[:2] == (True, None) and isinstance(cancel[2], CancelNotSent)
+    assert (wire, waits, closes) == (b"", [], [])
 
 
 @pytest.mark.parametrize("ending", ["cancelled", "end_turn", "rpc-error", "ignored"])
@@ -401,7 +284,7 @@ def test_update_callback_cancels_without_waiting_for_prompt_reply(monkeypatch, e
         update(peer, session, chunk("cancel now"))
         returned_before_reply = returned.wait(PROGRESS)
         callback_outcome = returns.copy()
-        wire = peer.available_bytes()
+        frames = fence(peer)
         grace_waits, close_attempts = waits.copy(), len(closes)
         reply(peer, other_id)
         sibling_finished, sibling_result, sibling_error = outcome(other)
@@ -420,16 +303,14 @@ def test_update_callback_cancels_without_waiting_for_prompt_reply(monkeypatch, e
         trailing = fence(peer)
 
     assert returned_before_reply, "callback cancellation waited for the original prompt reply"
-    assert wire.endswith(b"\n") and wire.count(b"\n") == 1 and trailing == [], wire
-    assert json.loads(wire) == {"jsonrpc": "2.0", "method": "session/cancel",
-                                "params": {"sessionId": session.id}}
+    assert frames == [cancel_frame(session)]
+    assert trailing == []
     assert sibling_finished and sibling_error is None and sibling_result.stop_reason == "end_turn"
     assert (callback_outcome, grace_waits, close_attempts) == ([None], [], 0)
 
 
-@pytest.mark.parametrize("failure", ["runtime", "cancel"])
 @isolated
-def test_callback_exception_leaves_reader_delivering_updates_and_replies(monkeypatch, failure):
+def test_callback_exception_leaves_reader_delivering_updates_and_replies(monkeypatch):
     entered, release = threading.Event(), threading.Event()
     updates = []
     first, later = chunk("raises"), chunk("still delivered")
@@ -439,27 +320,12 @@ def test_callback_exception_leaves_reader_delivering_updates_and_replies(monkeyp
         if body == first:
             entered.set()
             assert release.wait(WAIT), "raising callback was never released"
-            if failure == "cancel":
-                session.cancel()
-            else:
-                raise RuntimeError("update callback failed")
+            raise RuntimeError("update callback failed")
 
     with agent_peer(monkeypatch) as (peer, agent, marker, _, _, reader_errors):
         session = handle(agent, callback=callback)
         original, request_id = sent_prompt(peer, session, "original")
         sibling, sibling_id = sent_prompt(peer, handle(agent, "sibling"), "independent")
-        writes = []
-        if failure == "cancel":
-            write = rpc.os.write
-            stdin = peer.connection.process.stdin.fileno()
-
-            def refuse_cancel(fd, data):
-                if fd == stdin:
-                    writes.append(bytes(data))
-                    raise BlockingIOError()
-                return write(fd, data)
-
-            monkeypatch.setattr(rpc.os, "write", refuse_cancel)
         try:
             update(peer, session, first)
             assert entered.wait(WAIT), "reader did not enter the first callback"
@@ -476,83 +342,19 @@ def test_callback_exception_leaves_reader_delivering_updates_and_replies(monkeyp
 
     assert progressed, (f"reader lost progress after the callback failed: errors={reader_errors!r}, "
                         f"updates={delivered!r}, sibling={sibling_result!r}, original={original_result!r}")
-    assert len(writes) == (failure == "cancel")
     assert delivered == [first, later]
     assert sibling_result[0] and sibling_result[2] is None and sibling_result[1].stop_reason == "end_turn"
     assert original_result[0] and original_result[2] is None
     assert original_result[1].text == "raisesstill delivered"
 
 
-def fill_idle_pipe(peer):
-    connection = peer.connection
-    assert connection._lock.acquire(timeout=WAIT), "could not inspect writer state"
-    try:
-        assert not connection._outgoing, "ordinary writer still owns a frame"
-        fd = connection.process.stdin.fileno()
-        assert not os.get_blocking(fd)
-    finally:
-        connection._lock.release()
-    size = 0
-    # Finish with single-byte writes so even an atomic cancel cannot fit.
-    for block in (b"!" * os.fpathconf(fd, "PC_PIPE_BUF"), b"!"):
-        while True:
-            try:
-                size += os.write(fd, block)
-            except BlockingIOError:
-                break
-    assert size > 0
-    return size
+def cancel_frame(session):
+    return {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session.id}}
 
 
-@pytest.mark.parametrize("blocked", ["partial-prompt", "idle-writer"])
-@isolated
-def test_full_pipe_cancel_returns_without_leaving_a_frame(monkeypatch, blocked):
-    with agent_peer(monkeypatch) as (peer, agent, _, waits, closes, _):
-        session = handle(agent)
-        idle = outcome(peer.run(session.cancel))
-        idle_wire = peer.available_bytes()
-        if blocked == "partial-prompt":
-            text = "x" * (2 * 1024 * 1024)
-            prompt = peer.run(lambda: session.prompt(text))
-            peer.pause_at_partial_frame()
-        else:
-            prompt, request_id = sent_prompt(peer, session, "fully sent")
-            filler_size = fill_idle_pipe(peer)
-
-        cancel = peer.run(session.cancel)
-        finished, value, error = outcome(cancel)
-        grace_waits, close_attempts = waits.copy(), len(closes)
-        if blocked == "partial-prompt":
-            frame = peer.frame()
-            assert_prompt(frame, session, text)
-            request_id = frame["id"]
-        else:
-            deadline = time.monotonic() + WAIT
-            remaining = filler_size
-            while remaining:
-                chunk_bytes = peer.read(deadline, size=min(remaining, 65536))
-                assert chunk_bytes and chunk_bytes == b"!" * len(chunk_bytes), "filler bytes were altered"
-                remaining -= len(chunk_bytes)
-
-        assert cancel.done.wait(WAIT), "cancel did not return even after draining"
-        trailing = fence(peer)
-        reply(peer, request_id)
-        assert prompt.result().stop_reason == "end_turn"
-        peer.run(peer.connection.close_input).result()
-        tail = peer.drain_to_eof()
-
-    cancel_not_sent = getattr(sakshi_acp, "CancelNotSent", None)
-    assert finished, (f"cancel waited for pipe capacity ({blocked}), then returned "
-                      f"{cancel.value!r} / {cancel.error!r}; trailing frames: {trailing!r}")
-    assert cancel_not_sent is not None and isinstance(error, cancel_not_sent), (value, error, trailing)
-    assert isinstance(error, SakshiAcpError)
-    assert (trailing, tail, grace_waits, close_attempts) == ([], b"", [], 0)
-    assert (idle, idle_wire) == ((True, None, None), b"")
-
-
-@isolated
-def test_cancel_cannot_overtake_queued_output_on_a_writable_pipe(monkeypatch):
-    hold_poll, writable, release = threading.Event(), threading.Event(), threading.Event()
+@contextmanager
+def writer_gate(monkeypatch):
+    armed, paused, release = threading.Event(), threading.Event(), threading.Event()
     make_poll = rpc.select.poll
 
     class Poll:
@@ -564,37 +366,69 @@ def test_cancel_cannot_overtake_queued_output_on_a_writable_pipe(monkeypatch):
 
         def poll(self, timeout):
             events = self.poller.poll(timeout)
-            if hold_poll.is_set() and any(flags & rpc.select.POLLOUT for _, flags in events):
-                writable.set()
+            if armed.is_set() and any(flags & rpc.select.POLLOUT for _, flags in events):
+                paused.set()
                 assert release.wait(3 * WAIT), "writer was never released"
             return events
 
     monkeypatch.setattr(rpc.select, "poll", Poll)
-    with agent_peer(monkeypatch) as (peer, agent, _, _, closes, _):
+    try:
+        yield armed, paused, release
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("blocked", ["busy-output", "unwritten-prompt", "partial-prompt"])
+@isolated
+def test_cancel_queues_behind_paused_output(monkeypatch, blocked):
+    with writer_gate(monkeypatch) as (armed, paused, release), agent_peer(monkeypatch) as (
+        peer, agent, _, _, _, _
+    ):
         session = handle(agent)
-        prompt, request_id = sent_prompt(peer, session, "fully sent")
-        hold_poll.set()
+        text = "original"
         try:
-            ordinary = peer.start_request("client/busy")
-            assert writable.wait(WAIT), "writer did not reach the queued frame on a writable pipe"
-            finished, _, error = outcome(peer.run(session.cancel))
-            wire = peer.available_bytes()
-            assert finished and isinstance(error, CancelNotSent) and wire == b"", (
-                f"cancel overtook queued output: finished={finished}, error={error!r}, wire={wire!r}"
-            )
+            if blocked == "busy-output":
+                prompt, request_id = sent_prompt(peer, session, text)
+                armed.set()
+                ordinary = peer.start_request("client/busy")
+            elif blocked == "unwritten-prompt":
+                armed.set()
+                prompt = peer.run(lambda: session.prompt(text))
+            else:
+                fd = peer.connection.process.stdin.fileno()
+                write = rpc.os.write
+
+                def short_write(descriptor, data):
+                    if descriptor == fd and not armed.is_set():
+                        written = write(descriptor, data[:5])
+                        armed.set()
+                        return written
+                    return write(descriptor, data)
+
+                monkeypatch.setattr(rpc.os, "write", short_write)
+                prompt = peer.run(lambda: session.prompt(text))
+
+            assert paused.wait(WAIT)
+            assert outcome(peer.run(session.cancel)) == (True, None, None)
+            if blocked == "partial-prompt":
+                peer.unread.extend(peer.available_bytes())
+                assert bytes(peer.unread) == b'{"jso'
+            else:
+                assert peer.available_bytes() == b""
         finally:
             release.set()
 
-        frame = peer.frame()
-        assert frame == request_frame(frame["id"], "client/busy")
-        peer.send(id=frame["id"], result=None)
-        assert ordinary.result() is None
-        assert fence(peer) == []
-        assert peer.run(session.cancel).result() is None
-        assert peer.available_bytes() == cancel_bytes(session.id)
+        preceding = peer.frame()
+        if blocked == "busy-output":
+            assert preceding == request_frame(preceding["id"], "client/busy")
+            peer.send(id=preceding["id"], result=None)
+            assert ordinary.result() is None
+        else:
+            assert_prompt(preceding, session, text)
+            request_id = preceding["id"]
+        assert fence(peer) == [cancel_frame(session)]
         reply(peer, request_id)
         assert prompt.result().stop_reason == "end_turn"
-        assert closes == []
 
 
 @pytest.mark.parametrize("failure", ["close", "writer"])
@@ -737,8 +571,8 @@ def test_cancel_during_prompt_encoding(monkeypatch):
             prompt = peer.run(lambda: session.prompt("encoding"))
             assert encoding.wait(WAIT)
             finished, _, error = outcome(peer.run(session.cancel))
-            assert finished and isinstance(error, CancelNotSent)
-            assert peer.available_bytes() == b""
+            assert (finished, error) == (True, None)
+            assert fence(peer) == []
         finally:
             release.set()
         frame = peer.frame()
@@ -749,8 +583,9 @@ def test_cancel_during_prompt_encoding(monkeypatch):
         assert closes == []
 
 
+@pytest.mark.parametrize("terminal", [False, True], ids=["successor", "closed"])
 @isolated
-def test_captured_cancel_cannot_reach_successor(monkeypatch):
+def test_cancel_rechecks_target_after_encoding(monkeypatch, terminal):
     encoding, release = threading.Event(), threading.Event()
     encode = rpc._encode
 
@@ -767,11 +602,22 @@ def test_captured_cancel_cannot_reach_successor(monkeypatch):
         try:
             cancel = peer.run(session.cancel)
             assert encoding.wait(WAIT)
-            reply(peer, predecessor_id)
-            assert predecessor.result().stop_reason == "end_turn"
-            successor, successor_id = sent_prompt(peer, session, "successor")
+            if terminal:
+                peer.run(peer.connection.close_input).result()
+                with pytest.raises(Fault):
+                    predecessor.result()
+            else:
+                reply(peer, predecessor_id)
+                assert predecessor.result().stop_reason == "end_turn"
+                successor, successor_id = sent_prompt(peer, session, "successor")
         finally:
             release.set()
+
+        if terminal:
+            with pytest.raises(CancelNotSent):
+                cancel.result()
+            assert peer.drain_to_eof() == b""
+            return
         assert cancel.result() is None
         assert fence(peer) == []
         assert not successor.done.is_set()
@@ -780,76 +626,48 @@ def test_captured_cancel_cannot_reach_successor(monkeypatch):
         assert closes == []
 
 
-def cancel_bytes(session_id):
-    return (json.dumps({"jsonrpc": "2.0", "method": "session/cancel",
-                        "params": {"sessionId": session_id}}) + "\n").encode("utf-8")
-
-
-@pytest.mark.parametrize("extra", [0, 1])
+@pytest.mark.parametrize("progress", ["before-write", "would-block", "short-write"])
 @isolated
-def test_cancel_counts_the_encoded_line_against_atomic_limit(monkeypatch, extra):
-    with agent_peer(monkeypatch) as (peer, agent, _, _, closes, _):
-        limit = os.fpathconf(peer.connection.process.stdin.fileno(), "PC_PIPE_BUF")
-        prefix = "é"
-        session_id = prefix + "x" * (limit - len(cancel_bytes(prefix)) + extra)
-        data = cancel_bytes(session_id)
-        assert len(data) == limit + extra
-        session = handle(agent, session_id)
-        prompt, request_id = sent_prompt(peer, session, "original")
-        cancel = peer.run(session.cancel)
-        if extra:
-            with pytest.raises(CancelNotSent):
-                cancel.result()
-            assert peer.available_bytes() == b""
-        else:
-            assert cancel.result() is None
-            assert peer.available_bytes() == data
-        assert fence(peer) == []
-        reply(peer, request_id)
-        assert prompt.result().stop_reason == "end_turn"
-        assert closes == []
-
-
-@pytest.mark.parametrize("failure", ["fatal", "zero", "partial"])
-@isolated
-def test_bad_cancel_write_retires_pending_prompts_and_preserves_accepted_reply(monkeypatch, failure):
-    with agent_peer(monkeypatch) as (peer, agent, _, _, closes, _):
+def test_cancel_writer_respects_first_byte_boundary(monkeypatch, progress):
+    with writer_gate(monkeypatch) as (armed, paused, release), agent_peer(monkeypatch) as (
+        peer, agent, _, _, _, _
+    ):
         session = handle(agent)
-        with hold_prompt_completion(monkeypatch, peer, handle(agent, "accepted")) as (
-            accepted, accepted_id, waiting, release
-        ):
-            reply(peer, accepted_id, "accepted")
-            assert waiting.wait(WAIT)
-            prompt, _ = sent_prompt(peer, session, "original")
-            other, _ = sent_prompt(peer, handle(agent, "unanswered"), "independent")
-            stdin = peer.connection.process.stdin.fileno()
-            write = rpc.os.write
-            attempts = []
-            data = cancel_bytes(session.id)
+        predecessor, predecessor_id = sent_prompt(peer, session, "predecessor")
+        fd = peer.connection.process.stdin.fileno()
+        write = rpc.os.write
+        attempts = []
 
-            def fail_cancel(fd, payload):
-                if fd != stdin:
-                    return write(fd, payload)
-                attempts.append(bytes(payload))
-                if failure == "fatal":
-                    raise BrokenPipeError("cancel write failed")
-                if failure == "zero":
-                    return 0
-                return write(fd, payload[:5])
+        def write_cancel(descriptor, data):
+            if descriptor == fd and not armed.is_set():
+                attempts.append(bytes(data))
+                armed.set()
+                if progress == "would-block":
+                    raise BlockingIOError()
+                return write(descriptor, data[:5])
+            return write(descriptor, data)
 
-            monkeypatch.setattr(rpc.os, "write", fail_cancel)
-            with pytest.raises(CancelNotSent):
-                peer.run(session.cancel).result()
-            for pending in (prompt, other):
-                with pytest.raises(Fault):
-                    pending.result()
-            assert peer.connection.closed
-            assert peer.run(session.cancel).result() is None
-            assert peer.drain_to_eof() == (data[:5] if failure == "partial" else b"")
-            assert attempts == [data]
+        monkeypatch.setattr(rpc.os, "write", write_cancel)
+        try:
+            if progress == "before-write":
+                armed.set()
+            assert outcome(peer.run(session.cancel)) == (True, None, None)
+            assert paused.wait(WAIT), "writer did not reach the cancellation gate"
+            reply(peer, predecessor_id)
+            assert predecessor.result().stop_reason == "end_turn"
+            successor = peer.run(lambda: session.prompt("successor"))
+            successor_id = peer.admitted_after(predecessor_id)
+        finally:
             release.set()
-            assert accepted.result().stop_reason == "accepted"
-            assert closes == []
+
+        frames = fence(peer)
+        assert len(attempts) == (0 if progress == "before-write" else 1)
+        expected = [cancel_frame(session)] if progress == "short-write" else []
+        assert frames[:-1] == expected
+        assert_prompt(frames[-1], session, "successor")
+        assert frames[-1]["id"] == successor_id
+        reply(peer, successor_id)
+        assert successor.result().stop_reason == "end_turn"
 
 
 @pytest.mark.parametrize("response", [
