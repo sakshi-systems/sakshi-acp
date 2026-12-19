@@ -1,6 +1,6 @@
 # Running as another OS user
 
-An agent can run as a different operating-system user than the program that drives it, a sandbox user dedicated to it for instance ([Integration](integration.md)). The caller gives the session one **run-as prefix**, such as:
+An agent can run as a different operating-system user than the program that drives it, a sandbox user dedicated to it or to its team for instance ([Integration](integration.md)). The caller gives the session one **run-as prefix**, such as:
 
 ```
 sudo -n -u <user> -H --

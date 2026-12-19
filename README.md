@@ -16,7 +16,7 @@ One Python client for three coding agents over the [Agent Client Protocol](https
 - Sets a session's system prompt, tools, environment and loaded sources where each agent allows, and refuses to start a session whose value its agent cannot set per session.
 - Answers every permission request from the session's tool list, so turns run unattended.
 - Reports every failed turn as `quota`, `transient` or `other`, with the raw error and the tool calls already made.
-- Runs the agent as another OS user through a caller-given prefix, ends the agent process it started and proves it ended, and on request ends every process of a user dedicated to the agent.
+- Runs the agent as another OS user through a caller-given prefix, ends the agent process it started and proves it ended, and on request ends every process of a user dedicated to the agent or its team.
 
 ## What it does not do
 
@@ -25,7 +25,7 @@ One Python client for three coding agents over the [Agent Client Protocol](https
 - No installation, login or credentials: agents arrive installed and signed in.
 - No output schema for Codex, whose ACP server offers none.
 - No starting of Hermes's gateway, which Hermes needs running for every session.
-- No tracking of the processes an agent starts: a user dedicated to the agent contains them ([Integration](docs/integration.md)).
+- No tracking of the processes an agent starts: a user dedicated to the agent or its team contains them ([Integration](docs/integration.md)).
 
 ## Requirements
 
@@ -47,7 +47,7 @@ The adapters change fast, so the versions are pinned on purpose. A pin moves onl
 - [Given context](docs/given-context.md): system prompt, tools, environment and loaded sources, per agent.
 - [Faults](docs/faults.md): the three kinds and how each agent maps onto them.
 - [Another user](docs/another-user.md): the run-as prefix and its traps.
-- [Integration](docs/integration.md): a sandbox user for each agent, why and how.
+- [Integration](docs/integration.md): a sandbox user for an agent or a team, why and how.
 
 ## License
 
