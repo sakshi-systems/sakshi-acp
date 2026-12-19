@@ -1,22 +1,20 @@
 # Running as another OS user
 
-An agent can run as a different operating-system user than the program that drives it, a sandbox user dedicated to it or to its team for instance ([Integration](integration.md)). The caller gives the session one **run-as prefix**, such as:
+An agent can run as a different operating-system user than the program that drives it, a sandbox user dedicated to it or to its team for instance ([Integration](integration.md)). The caller supplies a trusted **run-as prefix**. A common example is
 
 ```
 sudo -n -u <user> -H --
 ```
 
-The library uses that one prefix twice:
+**Starting the agent.** Under the prefix, the launch shell receives the PATH and agent environment supplied for the target user. It changes into a directory that user can enter, reports its process id and waits for the library to confirm its identity. Only after confirmation does the shell replace itself with the agent, keeping the same process id and start time. This exchange finishes before ACP begins.
 
-- **To start the agent.** The agent's command is run under the prefix, inside a small wrapper that sets the PATH and the agent-process environment the caller gives, and changes into a directory the user can enter:
-
-  ```
-  sudo -n -u <user> -H -- env PATH=<that user's tool paths> KEY=VALUE … /bin/sh -c 'cd <a directory that user can enter> && exec <agent command>'
-  ```
-
-- **To end the agent.** The caller itself cannot signal another user's processes, so the library kills the agent process as that user, through the same prefix, and checks the kill's result instead of assuming it ([Ending](session.md#ending)). A user-wide end, on the caller's request, goes through the prefix as well. The prefix's user must therefore be able to run `kill` through it.
+**Ending the agent.** If the agent needs a kill, the library runs `kill` as that user through the same prefix and checks the result ([Ending](session.md#ending)). The prefix must allow that command. The caller’s explicit request to end a dedicated user’s processes also goes through this prefix.
 
 ## Getting the prefix right
+
+**Process and pipe requirements.** The prefix must either replace itself with the launch shell or wait for that shell as its sole direct child and relay termination to it. It must pass standard input and output through as pipes, leaving the exchange intact and stdout free of banners. The library refuses a launch that inserts an intermediate monitor or substitutes a pseudo-terminal for the pipes. Check the local policy even when using the example above.
+
+**Verification.** The library allows a short, bounded time to match the reported id to the system’s process record. If the exchange stalls, the reply is malformed or the process cannot be identified unambiguously, the library withholds confirmation, closes the input and cleans up the launch. The shell exits without running the agent if it receives no confirmation. [Starting](session.md#starting) explains how to retry failed cleanup. The caller must trust the prefix to run the requested command and respect this exchange.
 
 **No password prompt.** `-n` makes `sudo` fail instead of waiting for a password the library cannot type.
 
@@ -32,4 +30,4 @@ The working directory named when a session starts must be one the other user can
 - **Hermes** refuses it with `invalid_params`, when the session starts.
 - **Codex** accepts it, and fails only when a tool touches it.
 
-The library checks nothing on the agent's side of the prefix. It reports what the agent reports.
+The library leaves access checks for the session’s working directory to the agent and reports its answer.

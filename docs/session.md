@@ -16,7 +16,11 @@ The agent assigns the session an id, and the library reports it when the session
 
 The library starts each agent by its usual command. A caller whose adapter is installed at a pinned path gives that command instead.
 
-A start that does not complete ends its agent. If the agent refuses the opening request, or the start is interrupted before the agent answers it, for any reason including the caller's own interrupt, the library ends the agent process, as under [Ending](#ending), before the failure reaches the caller. No agent is left running without a handle to end it.
+As soon as it launches a process, the library takes responsibility for cleaning it up. It records the agent’s identity before opening ACP. A [run-as prefix](another-user.md#getting-the-prefix-right) must let the library verify that identity before the agent command runs.
+
+If identification, connection setup or the opening request fails, even through the caller’s own interrupt, the library cleans up the launch as under [Ending](#ending). After successful cleanup, a refusal of the opening request reaches the caller as `StartRefused` and other failures propagate unchanged. If cleanup fails, the caller receives `AgentNotEnded` with the original start failure as its cause. Call `close()` on that exception to retry cleanup when no agent handle was returned.
+
+This applies to launching the agent. A failure to open or configure a later session on a running agent leaves the agent and its other sessions in the caller’s hands.
 
 ## A turn
 
@@ -39,7 +43,7 @@ The same process continues a session turn after turn. Another process, later, lo
 
 A running turn can be cancelled at any moment. The agent stops the turn, the turn ends as cancelled, and the session stays usable for the next turn.
 
-The caller may give the cancel a grace, the time the agent has to acknowledge it; it is 10 seconds unless the caller gives another. A cancel the agent does not acknowledge within its grace ends the agent, in the order given under [Ending](#ending). The session is then loaded anew by its id before another turn. This is the library's only guarantee about time.
+The caller may give the cancel a grace, the time the agent has to acknowledge it; it is 10 seconds unless the caller gives another. A cancel the agent does not acknowledge within its grace ends the agent, in the order given under [Ending](#ending). The session is then loaded anew by its id before another turn.
 
 How long to let a turn run before cancelling it is the caller's policy, as retries are. A caller usually wants such a bound, because an agent may never return: Codex, for one, keeps a turn open indefinitely across a network cut and announces only that it is reconnecting.
 
@@ -52,16 +56,14 @@ An agent may start a turn that no prompt asked for. A Claude session does this w
 Ending the agent ends the one agent process the library started, and with it every session that process holds, in this order:
 
 1. **Close the agent's input,** then wait. A healthy agent usually ends its own tools and exits.
-2. **Terminate the agent,** then wait. Under a [run-as prefix](another-user.md) the library started `sudo`, and `sudo` relays the signal to the agent it runs.
-3. **Kill the agent process itself,** as the agent's own user. A hung agent survives the death of its wrapper: killing the `sudo` that started it leaves the agent running, orphaned, and no longer reachable through the wrapper. `sudo` does not relay a kill either. So the library kills the agent, not its wrapper, through the same prefix.
+2. **Terminate the started process,** then wait. When a [run-as prefix](another-user.md#getting-the-prefix-right) leaves a waiting wrapper, that wrapper relays the termination signal to the agent.
+3. **Kill the agent process itself** if it still runs. A hung agent can survive its wrapper. The library sends the kill to the recorded agent alone, through the same prefix when one was used, and checks the result.
 
-A healthy agent never reaches step 3. On input close it usually ends its running tools itself within a few seconds and exits. Codex may outlast the wait, and then the terminate step ends it, again with its tools.
+The library records the process id and start time together. It checks that identity before signaling and during each wait. A missing process or a different start time proves the original process is gone. The wrapper’s exit alone proves nothing about a surviving child.
 
-The library proves the end instead of assuming it:
+Two limits apply. On Linux the start time has the resolution of a clock tick, so two uses of the same id within one tick can look identical. On either system an id can be reused between the last check and the signal, which can then reach the new process. The library uses the same checks on both systems.
 
-- It knows the agent process by its process id together with the moment that process started, both read from the system's record of the process. A process id the system gave to another process before the end reads it is therefore never taken for the agent. Between that read and the kill a narrow window remains: if the agent exits inside it and the system gives its id to another process, the kill reaches that process. macOS offers no way to close the window. Linux offers one, which the library does not use, so the end behaves the same on both.
-- It checks the result of every kill it sends.
-- It counts the agent ended only once that process is seen gone. An end that lacks this evidence says so and leaves the agent not ended, and ending it again tries again.
+A failed signal, an unreadable record or a final wait without proof raises `AgentNotEnded`. The agent’s `ended` remains false and calling `close()` again retries against the original identity. Concurrent calls wait for the current attempt to finish. After a successful close, further calls do nothing.
 
 ### What ending does not reach
 
