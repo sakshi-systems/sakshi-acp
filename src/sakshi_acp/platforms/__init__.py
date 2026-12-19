@@ -42,4 +42,8 @@ def process_reader() -> ProcessReaderProtocol:
         from .darwin import DarwinReader
 
         return DarwinReader()
+    if sys.platform.startswith("linux"):
+        from .linux import LinuxReader
+
+        return LinuxReader()
     raise UnsupportedPlatform(sys.platform)

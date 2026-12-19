@@ -174,7 +174,7 @@ def test_of_user_returns_matching_real_uids_and_preserves_command_bytes(monkeypa
 
 def test_factory_selects_darwin_and_refuses_other_platforms(monkeypatch):
     assert isinstance(process_reader(), darwin.DarwinReader)
-    monkeypatch.setattr(sys, "platform", "linux")
-    with pytest.raises(UnsupportedPlatform, match=r"linux.*macOS") as raised:
+    monkeypatch.setattr(sys, "platform", "freebsd")
+    with pytest.raises(UnsupportedPlatform, match=r"freebsd.*macOS and Linux") as raised:
         process_reader()
-    assert raised.value.platform == "linux"
+    assert raised.value.platform == "freebsd"

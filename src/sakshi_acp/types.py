@@ -67,7 +67,7 @@ class UnsupportedPlatform(SakshiAcpError):
     platform: str
 
     def __str__(self) -> str:
-        return f"Process reading on {self.platform!r} is unsupported. The supported platform is macOS."
+        return f"Process reading on {self.platform!r} is unsupported. Supported platforms are macOS and Linux."
 
 
 @dataclass(frozen=True)
