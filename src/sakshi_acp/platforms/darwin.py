@@ -51,6 +51,8 @@ def _query(selector: int, value: int, buffer: ctypes.Array | None = None) -> int
 
 
 class DarwinReader:
+    user_end_guard = ""
+
     def read(self, pid: int) -> ProcessRecord | None:
         if not 0 <= pid <= _MAX_PID:
             raise ValueError(f"PID out of range: {pid}")

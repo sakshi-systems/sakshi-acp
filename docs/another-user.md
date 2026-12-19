@@ -24,9 +24,9 @@ sudo -n -u <user> -H --
 
 ## Verifying a dedicated account
 
-The prefix in `RunAs(prefix, path, start_dir)` chooses the account. The caller must trust it to run the requested command as the intended unprivileged user, without prompting or adding output. Deploy the helper without ambient capabilities on Linux. Use trusted system executables that gain no privileges across `exec`. These conditions are the caller’s responsibility. The library cannot tell whether the chosen account is dedicated. See [Integration](integration.md#why) for the limits of this boundary.
+The prefix in `RunAs(prefix, path, start_dir)` chooses the account. Use a trusted, responsive prefix that runs the requested command as the intended unprivileged user without prompting or adding output. It must preserve the private text pipes unchanged. The library alone writes the confirmation line. Deploy the helper without ambient capabilities on Linux. Use trusted system executables that gain no privileges across `exec`. These conditions are the caller’s responsibility. The library cannot tell whether the chosen account is dedicated. See [Integration](integration.md#why) for the limits of this boundary.
 
-For a user-wide end the library invokes the prefix once. One shell checks that its real and effective user IDs agree and exclude root and the caller’s real, effective and available saved IDs. On Linux it also requires an empty effective capability set. The shell reports its user ID and waits. The library independently refuses root and the caller’s IDs before writing the confirmation line. Only on confirmation does that same shell run the [user-wide command](session.md#ending-a-dedicated-users-processes).
+For a user-wide end the library invokes the prefix once. One shell checks that its real and effective user IDs agree and exclude root and the caller’s real, effective and available saved IDs. On Linux it also requires an empty effective capability set. The shell reports its user ID and waits. The library independently refuses root and the caller’s IDs before writing the confirmation line. The shell reads one text line. EOF or any answer other than `go` stops the exchange. On confirmation that same shell runs the [user-wide command](session.md#ending-a-dedicated-users-processes).
 
 ## The session's working directory
 

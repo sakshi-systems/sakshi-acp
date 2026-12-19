@@ -2,9 +2,13 @@
 
 import sys
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from ..types import UnsupportedPlatform
+
+if TYPE_CHECKING:
+    from .darwin import DarwinReader
+    from .linux import LinuxReader
 
 
 @dataclass(frozen=True)
@@ -36,14 +40,23 @@ class ProcessReaderProtocol(Protocol):
         ...
 
 
-def process_reader() -> ProcessReaderProtocol:
-    """Construct the process reader for the current platform."""
+def _reader_type() -> "type[DarwinReader] | type[LinuxReader]":
     if sys.platform == "darwin":
         from .darwin import DarwinReader
 
-        return DarwinReader()
+        return DarwinReader
     if sys.platform.startswith("linux"):
         from .linux import LinuxReader
 
-        return LinuxReader()
+        return LinuxReader
     raise UnsupportedPlatform(sys.platform)
+
+
+def process_reader() -> ProcessReaderProtocol:
+    """Construct the process reader for the current platform."""
+    return _reader_type()()
+
+
+def user_end_guard() -> str:
+    """Return the current platform's shell guard."""
+    return _reader_type().user_end_guard

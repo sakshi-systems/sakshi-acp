@@ -96,7 +96,7 @@ A [dedicated account](integration.md#why) can contain an agent’s tools even af
 
 ### Ending a dedicated user’s processes
 
-Call `end_user(run_as, reader)` explicitly to end the processes of the dedicated account named by the [trusted prefix](another-user.md#verifying-a-dedicated-account). Supply a process reader with [visibility into that account](integration.md#setting-up-a-sandbox-user). The library takes the cutoff from that reader immediately before writing the confirmation line and uses the same reader to list the account’s processes afterward.
+Call `end_user(run_as, reader)` explicitly to end the processes of the dedicated account named by the [trusted prefix](another-user.md#verifying-a-dedicated-account). Supply a process reader with [visibility into that account](integration.md#setting-up-a-sandbox-user). This synchronous call can block while the prefix or helper is unresponsive. The library sets no deadline. It takes the cutoff from that reader immediately before writing the confirmation line and uses the same reader to list the account’s processes afterward.
 
 The operating system decides which processes the helper can signal. The library cannot guarantee delivery to every process or complete disappearance of the account’s processes.
 

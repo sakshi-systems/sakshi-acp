@@ -30,7 +30,6 @@ class RunAs:
     prefix: tuple[str, ...]
     path: str
     start_dir: str
-    expected_uid: int | None = None
 
 
 def launch_argv(command: Sequence[str], run_as: RunAs | None, agent_env: Mapping[str, str] | None = None) -> list[str]:

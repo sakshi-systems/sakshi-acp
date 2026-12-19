@@ -9,6 +9,25 @@ from . import ProcessRecord
 
 
 class LinuxReader:
+    user_end_guard = r"""
+# Redirection opens this shell's own status.
+cap_eff_seen=
+while :; do
+    if ! read -r key value extra; then
+        [ -z "$key$value$extra" ] || exit 1
+        break
+    fi
+    case "$key" in
+        CapEff:*)
+            [ "$key" = CapEff: ] && [ -z "$cap_eff_seen$extra" ] &&
+                [ "$value" = 0000000000000000 ] || exit 1
+            cap_eff_seen=yes
+            ;;
+    esac
+done < /proc/self/status || exit 1
+[ "$cap_eff_seen" = yes ] || exit 1
+"""
+
     def __init__(self, proc_root: str = "/proc", clock_tick: int | None = None):
         self._proc_root = Path(proc_root)
         self._clock_tick = os.sysconf("SC_CLK_TCK") if clock_tick is None else clock_tick
