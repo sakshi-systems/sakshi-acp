@@ -7,9 +7,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from sakshi_acp import AgentNotEnded, Fault, Given, Session, StartRefused, ToolCall
+from sakshi_acp import Agent, AgentNotEnded, Fault, Given, Session, StartRefused, ToolCall
 from sakshi_acp.platforms import ProcessRecord
 from scripts import smoke
+
+from pipe_peer import isolated, pipe_peer, request_frame
 
 
 ORIGINAL = ProcessRecord(pid=42, parent=41, uid=501, started=1_700_000_000_000_000,
@@ -19,16 +21,16 @@ ORIGINAL = ProcessRecord(pid=42, parent=41, uid=501, started=1_700_000_000_000_0
 @pytest.fixture
 def run_smoke(monkeypatch, capsys):
     def run(*, original=ORIGINAL, observed=None, factory_error=None, read_error=None,
-            close_fails=False, stop_reason="end_turn", fault=None, setup_error=None, malformed=None):
+            close_fails=False, stop_reason="end_turn", fault=None, setup_error=None, malformed=None,
+            prompt_action=None):
         events = []
         now = 0
 
-        def prompt(_):
+        def prompt(text):
             nonlocal now
             now += 3
-            if malformed == "null_reply":
-                connection = SimpleNamespace(request=lambda *args: None)
-                return Session(SimpleNamespace(connection=connection), "session-id", Given(), None).prompt("test")
+            if prompt_action is not None:
+                return prompt_action(text)
             if malformed == "result":
                 return SimpleNamespace(stop_reason="end_turn", text=None)
             if fault is not None:
@@ -191,7 +193,7 @@ def test_smoke_preserves_a_turn_fault_alongside_disappearance(run_smoke):
 
 @pytest.mark.parametrize("malformed, field", [
     ("info", "setup_error"), ("id", "setup_error"),
-    ("null_reply", "turn_error"), ("result", "turn_error"),
+    ("result", "turn_error"),
 ])
 def test_malformed_response_keeps_all_diagnostics(run_smoke, malformed, field):
     status, report = run_smoke(malformed=malformed, close_fails=True, read_error=OSError("lookup failed"))
@@ -199,6 +201,49 @@ def test_malformed_response_keeps_all_diagnostics(run_smoke, malformed, field):
     assert status == 1
     assert report[field].startswith("AttributeError:")
     assert ("setup_error" in report) != ("turn_error" in report)
+    assert report["close_error"] == "AgentNotEnded: close lost its evidence"
+    assert report["process_observation"] == "error"
+    assert report["observation_error"] == "OSError: lookup failed"
+
+
+@isolated
+def test_smoke_reports_null_wire_result_with_tool_evidence(run_smoke):
+    agent = Agent.__new__(Agent)
+    agent._sessions = {}
+    agent.quota = None
+    with pipe_peer(agent._on_request, agent._on_notification) as peer:
+        agent.connection = peer.connection
+        session = Session(agent, "session-id", Given(), None)
+        agent._sessions[session.id] = session
+
+        def reply_to_prompt():
+            frame = peer.frame()
+            assert frame == request_frame(frame["id"], "session/prompt", {
+                "sessionId": session.id, "prompt": [{"type": "text", "text": smoke.PROMPT}],
+            })
+            peer.send(method="session/update", params={"sessionId": session.id, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "call-1", "name": "Write", "kind": "edit",
+                "status": "completed",
+            }})
+            peer.send(id=frame["id"], result=None)
+
+        def scripted_peer():
+            try:
+                reply_to_prompt()
+            except BaseException:
+                peer.connection.close_input()
+                raise
+
+        responder = peer.run(scripted_peer)
+        status, report = run_smoke(prompt_action=session.prompt, close_fails=True,
+                                   read_error=OSError("lookup failed"))
+        responder.result()
+
+    assert status == 1
+    assert report["fault"] == "other"
+    assert "stopReason" in report["error"]["message"]
+    assert report["tool_calls"] == [["Write", "edit", "completed"]]
+    assert "turn_error" not in report
     assert report["close_error"] == "AgentNotEnded: close lost its evidence"
     assert report["process_observation"] == "error"
     assert report["observation_error"] == "OSError: lookup failed"

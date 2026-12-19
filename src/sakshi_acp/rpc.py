@@ -8,8 +8,11 @@ import select
 import subprocess
 import threading
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Iterator, Literal
+
+from .types import CancelNotSent, SakshiAcpError
 
 RequestHandler = Callable[[str, dict], Any]
 NotificationHandler = Callable[[str, dict], None]
@@ -43,6 +46,10 @@ class ConnectionClosed(RpcError):
 
 @dataclass
 class _Pending:
+    session_id: str | None = None
+    owner: object | None = None
+    committed: bool = False
+    sent: bool = False
     done: threading.Event = field(default_factory=threading.Event)
     result: Any = None
     error: RpcError | None = None
@@ -51,6 +58,7 @@ class _Pending:
 @dataclass
 class _Frame:
     data: memoryview
+    pending: _Pending | None = None
     offset: int = 0
     done: threading.Event = field(default_factory=threading.Event)
     error: ConnectionClosed | None = None
@@ -95,10 +103,12 @@ class Connection:
         self._lock = threading.Lock()
         self._ready = threading.Condition(self._lock)
         self._pending: dict[int, _Pending] = {}
+        self._prompts: dict[str, _Pending] = {}
         self._outgoing: deque[_Frame] = deque()
         self._next_id = 0
         self._failure: str | None = None
         self._stdin_fd: int | None = None
+        self._pipe_buf: int | None = None
         # A one-shot claim lets startup cleanup race a delayed reader safely.
         self._stdout_claim = stdout_claim if stdout_claim is not None else StdoutClaim()
         self._reader = threading.Thread(target=self._read, name="acp-reader", daemon=True)
@@ -120,6 +130,13 @@ class Connection:
             fd = self.process.stdin.fileno()
             os.set_blocking(fd, False)
             self._stdin_fd = fd
+            try:
+                limit = os.fpathconf(fd, "PC_PIPE_BUF")
+            except (OSError, ValueError):
+                pass
+            else:
+                if limit > 0:
+                    self._pipe_buf = limit
         self._writer.start()
         self._reader.start()
 
@@ -128,19 +145,76 @@ class Connection:
         with self._lock:
             return self._failure is not None
 
-    def request(self, method: str, params: dict) -> Any:
+    def _check_request_thread(self) -> None:
+        if threading.current_thread() is self._reader:
+            raise SakshiAcpError("a synchronous request cannot run on its connection's reader")
+
+    def request(self, method: str, params: dict, *, prompt_owner: object | None = None) -> Any:
         """Send a request and wait, without a bound, for its answer."""
-        with self._lock:
-            self._check_open()
-            request_id = self._next_id
-            self._next_id += 1
+        self._check_request_thread()
+        session_id = params["sessionId"] if prompt_owner is not None else None
         pending = _Pending()
-        self._admit({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
-                    request=(request_id, pending))
+        pending.session_id = session_id
+        pending.owner = prompt_owner
+        try:
+            with self._lock:
+                self._check_open()
+                if session_id is not None:
+                    if session_id in self._prompts:
+                        raise SakshiAcpError("a turn is already running in this session")
+                    self._prompts[session_id] = pending
+                request_id = self._next_id
+                self._next_id += 1
+            self._admit({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
+                        request=(request_id, pending))
+        except BaseException:
+            if session_id is not None:
+                with self._lock:
+                    if not pending.committed:
+                        self._retire_prompt(pending)
+            raise
         pending.done.wait()
         if pending.error is not None:
             raise pending.error
         return pending.result
+
+    @contextmanager
+    def _active_prompt(self, session_id: str) -> Iterator[_Pending | None]:
+        """Keep the selected prompt active while the session accounts for an update."""
+        with self._lock:
+            yield self._prompts.get(session_id)
+
+    def _retire_prompt(self, pending: _Pending) -> None:
+        session_id = pending.session_id
+        if session_id is not None and self._prompts.get(session_id) is pending:
+            del self._prompts[session_id]
+
+    def _cancel_prompt(self, target: _Pending) -> None:
+        session_id = target.session_id
+        data = _encode({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}})
+        with self._ready:
+            if self._prompts.get(session_id) is not target:
+                return
+            if not target.sent or self._outgoing:
+                raise CancelNotSent("the agent's input is busy")
+            fd = self._stdin_fd
+            if fd is None or self._pipe_buf is None or len(data) > self._pipe_buf:
+                raise CancelNotSent("the cancellation cannot be written atomically")
+            try:
+                written = os.write(fd, data)
+            except (BlockingIOError, InterruptedError) as exc:
+                raise CancelNotSent("the cancellation could not be written immediately") from exc
+            except OSError as exc:
+                reason = f"cannot write cancellation to the agent: {exc}"
+            else:
+                if written == len(data):
+                    return
+                reason = f"incomplete cancellation write to the agent: {written} of {len(data)} bytes"
+            try:
+                self._terminate_locked(reason)
+            except OSError as exc:
+                raise CancelNotSent(reason) from exc
+            raise CancelNotSent(reason)
 
     def notify(self, method: str, params: dict) -> None:
         frame = self._admit({"jsonrpc": "2.0", "method": method, "params": params})
@@ -149,20 +223,24 @@ class Connection:
             raise frame.error
 
     def _admit(self, message: dict, *, request: tuple[int, _Pending] | None = None) -> _Frame:
-        frame = _Frame(memoryview((json.dumps(message) + "\n").encode("utf-8")))
+        pending = request[1] if request is not None else None
+        frame = _Frame(memoryview(_encode(message)))
+        frame.pending = pending
         with self._ready:
             self._check_open()
             try:
                 if request is not None:
-                    request_id, pending = request
-                    self._pending[request_id] = pending
+                    self._pending[request[0]] = request[1]
                 self._outgoing.append(frame)
                 self._ready.notify()
+                if pending is not None:
+                    pending.committed = True
             except BaseException:
-                if self._outgoing and self._outgoing[-1] is frame:
-                    self._outgoing.pop()
-                if request is not None:
-                    self._pending.pop(request[0], None)
+                if pending is None or not pending.committed:
+                    if self._outgoing and self._outgoing[-1] is frame:
+                        self._outgoing.pop()
+                    if request is not None:
+                        self._pending.pop(request[0], None)
                 raise
         return frame
 
@@ -175,27 +253,31 @@ class Connection:
 
     def _terminate(self, reason: str) -> None:
         with self._ready:
-            if self._failure is None:
-                self._failure = reason
-            self._stdin_fd = None
-            for pending in self._pending.values():
-                if not pending.done.is_set():
-                    pending.error = ConnectionClosed(None, self._failure)
-                    pending.done.set()
-            self._pending.clear()
-            for frame in self._outgoing:
-                if not frame.done.is_set():
-                    frame.error = ConnectionClosed(None, self._failure)
-                    frame.done.set()
-            self._outgoing.clear()
-            self._ready.notify_all()
-            # Retry an interrupted close through the stream that still owns stdin.
-            if not self.process.stdin.closed:
-                try:
-                    self.process.stdin.close()
-                except OSError:
-                    if not self.process.stdin.closed:
-                        raise
+            self._terminate_locked(reason)
+
+    def _terminate_locked(self, reason: str) -> None:
+        if self._failure is None:
+            self._failure = reason
+        self._stdin_fd = None
+        self._prompts.clear()
+        for pending in self._pending.values():
+            if not pending.done.is_set():
+                pending.error = ConnectionClosed(None, self._failure)
+                pending.done.set()
+        self._pending.clear()
+        for frame in self._outgoing:
+            if not frame.done.is_set():
+                frame.error = ConnectionClosed(None, self._failure)
+                frame.done.set()
+        self._outgoing.clear()
+        self._ready.notify_all()
+        # Retry an interrupted close through the stream that still owns stdin.
+        if not self.process.stdin.closed:
+            try:
+                self.process.stdin.close()
+            except OSError:
+                if not self.process.stdin.closed:
+                    raise
 
     def _write(self) -> None:
         with self._lock:
@@ -219,17 +301,24 @@ class Connection:
                         continue
                     _, flags = events[0]
                     if flags & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
-                        raise OSError("agent input pipe is unavailable")
+                        self._terminate_locked("cannot write to the agent: agent input pipe is unavailable")
+                        return
                     if not flags & select.POLLOUT:
                         continue
                     try:
                         written = os.write(fd, frame.data[frame.offset:])
                     except (BlockingIOError, InterruptedError):
                         continue
+                    except OSError as exc:
+                        self._terminate_locked(f"cannot write to the agent: {exc}")
+                        return
                     if written == 0:
-                        raise OSError("zero-byte write to agent input")
+                        self._terminate_locked("cannot write to the agent: zero-byte write to agent input")
+                        return
                     frame.offset += written
                     if frame.offset == len(frame.data):
+                        if frame.pending is not None:
+                            frame.pending.sent = True
                         frame.done.set()
                         self._outgoing.popleft()
                         del frame
@@ -302,5 +391,10 @@ class Connection:
             if self._pending.get(request_id) is pending:
                 pending.result = result
                 pending.error = error
-                pending.done.set()
                 del self._pending[request_id]
+                self._retire_prompt(pending)
+                pending.done.set()
+
+
+def _encode(message: dict) -> bytes:
+    return (json.dumps(message) + "\n").encode("utf-8")

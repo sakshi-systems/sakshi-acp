@@ -6,15 +6,16 @@ import subprocess
 import threading
 import time
 from concurrent.futures import Future
-from typing import Any, Callable, Sequence
+from copy import deepcopy
+from typing import Any, Callable, Sequence, cast
 
 from . import permissions
 from .agents import AgentProfile, profile
 from .platforms import ProcessRecord, process_reader
 from .processes import (LAUNCH_TIMEOUT, Ending, RunAs, _recover_launch, acknowledge_launch, launch_record, spawn,
                         stop_unverified_launch)
-from .rpc import Connection, ConnectionClosed, RpcError, StdoutClaim
-from .types import AgentNotEnded, Fault, Given, SakshiAcpError, StartRefused, ToolCall, TurnResult
+from .rpc import Connection, RpcError, StdoutClaim
+from .types import AgentNotEnded, Fault, Given, StartRefused, ToolCall, TurnResult
 
 UpdateHandler = Callable[[dict], None]
 PROTOCOL_VERSION = 1
@@ -99,6 +100,7 @@ class Agent:
                     on_update: UpdateHandler | None = None) -> Session:
         """Start a session in ``cwd``. A value of ``given`` the agent cannot set per session is refused
         before the agent is asked; a refusal by the agent raises ``StartRefused``."""
+        self.connection._check_request_thread()
         params = self.profile.session_params(given)
         try:
             result = self.connection.request(
@@ -114,6 +116,7 @@ class Agent:
                      on_update: UpdateHandler | None = None) -> Session:
         """Load a session by its id in the same working directory it was started in. An id the agent
         does not know is a ``Fault``."""
+        self.connection._check_request_thread()
         params = self.profile.session_params(given)
         session = Session(self, session_id, given, on_update)
         self._sessions[session_id] = session
@@ -158,8 +161,13 @@ class Agent:
 
     def _on_request(self, method: str, params: dict) -> Any:
         if method == "session/request_permission":
-            session = self._sessions.get(params.get("sessionId"))
-            given = session.given if session else Given()
+            session_id = params.get("sessionId")
+            with self.connection._active_prompt(session_id) as pending:
+                if pending is not None:
+                    given = cast(_Turn, pending.owner).given
+                else:
+                    session = self._sessions.get(session_id)
+                    given = session.given if session else Given()
             return permissions.answer(params, given.allowed_tools, given.denied_tools)
         raise RpcError(-32601, f"{method} is not offered by this client")
 
@@ -167,9 +175,17 @@ class Agent:
         if method == "quota/status_update":
             self.quota = params
         elif method == "session/update":
-            session = self._sessions.get(params.get("sessionId"))
+            session_id = params.get("sessionId")
+            update = params.get("update") or {}
+            with self.connection._active_prompt(session_id) as pending:
+                if pending is not None:
+                    turn = cast(_Turn, pending.owner)
+                    turn.record(update)
+                    session = turn.session
+                else:
+                    session = self._sessions.get(session_id)
             if session is not None:
-                session._on_update(params.get("update") or {})
+                session._on_update(update)
 
 
 class Session:
@@ -182,45 +198,34 @@ class Session:
         self.on_update = on_update
         self.models: list[str] = []
         self.efforts: list[str] = []
-        self._turn: _Turn | None = None
-        self._turn_lock = threading.Lock()
 
     def prompt(self, text: str) -> TurnResult:
         """Run one turn and wait for it to end, without a bound of the library's own. A failed turn
         raises ``Fault``."""
-        turn = _Turn()
-        with self._turn_lock:
-            if self._turn is not None:
-                raise SakshiAcpError("a turn is already running in this session")
-            self._turn = turn
+        connection = self.agent.connection
+        connection._check_request_thread()
+        turn = _Turn(self)
         try:
-            result = self.agent.connection.request(
-                "session/prompt", {"sessionId": self.id, "prompt": [{"type": "text", "text": text}]})
+            result = connection.request(
+                "session/prompt", {"sessionId": self.id, "prompt": [{"type": "text", "text": text}]},
+                prompt_owner=turn)
         except RpcError as exc:
             raise self.agent.fault(exc, turn.calls()) from None
-        finally:
-            with self._turn_lock:
-                self._turn = None
-            turn.done.set()
-        return TurnResult(text="".join(turn.text), stop_reason=result.get("stopReason"),
+        stop_reason = result.get("stopReason") if isinstance(result, dict) else None
+        if not isinstance(stop_reason, str) or not stop_reason:
+            error = RpcError(None, "a prompt result must contain a nonempty string stopReason")
+            raise Fault("other", error.as_dict(), turn.calls())
+        return TurnResult(text="".join(turn.text), stop_reason=stop_reason,
                           usage=result.get("usage"), quota=self.agent.quota, tool_calls=turn.calls(),
                           cost=turn.cost)
 
-    def cancel(self, grace: float = 10.0) -> bool:
-        """Cancel the running turn. If the agent does not end it within ``grace`` seconds, the agent is
-        ended, and the session must be loaded anew by its id. Returns whether the agent acknowledged."""
-        with self._turn_lock:
-            turn = self._turn
-        if turn is None:
-            return True
-        try:
-            self.agent.connection.notify("session/cancel", {"sessionId": self.id})
-        except ConnectionClosed:
-            pass
-        if turn.done.wait(grace):
-            return True
-        self.agent.close()
-        return False
+    def cancel(self) -> None:
+        """Send an immediate cancellation for this handle's pending prompt, if any."""
+        connection = self.agent.connection
+        with connection._active_prompt(self.id) as target:
+            if target is None or cast(_Turn, target.owner).session is not self:
+                return
+        connection._cancel_prompt(target)
 
     def _configure(self, result: dict, model: str, effort: str) -> None:
         options = {option.get("id"): option for option in result.get("configOptions") or []}
@@ -236,19 +241,19 @@ class Session:
                 raise StartRefused(f"{method} {params}", exc.as_dict()) from None
 
     def _on_update(self, update: dict) -> None:
-        with self._turn_lock:
-            turn = self._turn
-        if turn is not None:
-            turn.record(update)
         if self.on_update is not None:
-            self.on_update(update)
+            try:
+                self.on_update(update)
+            except Exception:
+                pass
 
 
 class _Turn:
-    def __init__(self) -> None:
+    def __init__(self, session: Session) -> None:
+        self.session = session
+        self.given = session.given
         self.text: list[str] = []
         self.cost: dict | None = None
-        self.done = threading.Event()
         self._calls: dict[str, ToolCall] = {}
 
     def record(self, update: dict) -> None:
@@ -260,7 +265,7 @@ class _Turn:
         elif kind in ("tool_call", "tool_call_update"):
             self._record_call(update)
         elif kind == "usage_update" and update.get("cost") is not None:
-            self.cost = update["cost"]
+            self.cost = deepcopy(update["cost"])
 
     def _record_call(self, update: dict) -> None:
         call_id = update.get("toolCallId")

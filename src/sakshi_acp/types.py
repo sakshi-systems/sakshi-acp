@@ -13,6 +13,10 @@ class SakshiAcpError(Exception):
     """Base of every error the library raises."""
 
 
+class CancelNotSent(SakshiAcpError):
+    """The cancellation could not be sent immediately as a complete notification."""
+
+
 @dataclass
 class ToolCall:
     """A tool call as the agent streamed it: the name and kind it gave, its latest title and status."""
