@@ -155,12 +155,16 @@ class Agent:
     def _on_request(self, method: str, params: dict) -> Any:
         if method == "session/request_permission":
             session_id = params.get("sessionId")
+            if not isinstance(session_id, str) or not session_id:
+                return permissions.refuse(params)
             with self.connection.active_prompt(session_id) as owner:
                 if owner is not None:
                     given = cast(_Turn, owner).given
                 else:
                     session = self._sessions.get(session_id)
-                    given = session.given if session else Given()
+                    given = session.given if session is not None else None
+            if given is None:
+                return permissions.refuse(params)
             return permissions.answer(params, given.allowed_tools, given.denied_tools)
         raise RpcError(-32601, f"{method} is not offered by this client")
 
