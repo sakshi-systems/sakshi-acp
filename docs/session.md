@@ -26,7 +26,7 @@ This applies to launching the agent. A failure to open or configure a later sess
 
 ## A turn
 
-Each connection accepts one outstanding prompt per session ID. A competing prompt for that ID is refused even through another handle. While a prompt is outstanding, the handle that started it receives the session’s updates and supplies the tool policy for permission requests. Its turn retains the streamed text and tool calls. For an interrupted call, follow [Starting](#starting).
+Each connection accepts one outstanding prompt per session ID. A prompt becomes outstanding when it enters the outgoing queue, after the library finishes encoding it. A competing prompt for that ID is refused even through another handle. While a prompt is outstanding, the handle that started it receives the session’s updates and supplies the tool policy for permission requests. Its turn retains the streamed text and tool calls. For an interrupted call, follow [Starting](#starting).
 
 When the turn ends, the caller receives:
 
@@ -53,11 +53,13 @@ For a missing, invalid or unknown ID the library drops updates and grants no per
 
 ## Cancelling
 
-`session.cancel()` takes no arguments. It targets only the prompt started through that handle and current when cancellation begins. It returns `None` without sending anything if the handle has no pending prompt or the connection has already accepted that prompt’s reply, even if the prompting thread has yet to wake up. A successor never receives that cancellation.
+`session.cancel()` takes no arguments. On an open connection it captures the outstanding prompt started through that handle when it first checks for a target. If there is none, it returns `None` without sending anything. This includes a prompt still being prepared and a prompt whose reply the connection already accepted, even if the prompting thread has yet to wake up.
 
-Once the prompt is fully written, the library tries to send the complete cancellation immediately. A successful send returns `None` without waiting for the agent. Only the prompting call tells how the turn ended. Its stop reason can be `cancelled` or another reason, or the call can raise a [fault](faults.md).
+The library keeps that original target while preparing the cancellation. If the prompt is still current, the library queues the cancellation behind earlier messages. The call returns `None` without waiting for pipe space, delivery or a reply.
 
-For a live prompt, `cancel()` raises `CancelNotSent` if the prompt is still being prepared or sent, output is busy, the pipe lacks space or the cancellation is too large for one atomic write. The library leaves no cancellation queued. A fatal write failure also raises `CancelNotSent` and ends the connection, affecting all pending requests. Take care when retrying. A new call targets the prompt current at that time, which may be a different turn.
+If the captured prompt ends before the first cancellation byte is written, the library drops the cancellation. Once a byte goes out, the writer finishes that message before sending a successor prompt unless the connection fails. This ordering governs what the client writes. The notification carries only the session ID, so the library cannot control when the agent handles it.
+
+`CancelNotSent` means the connection has already failed or closed when the library checks for a target or tries to queue the cancellation. That failure takes precedence even on an idle handle. A later connection failure reaches outstanding prompts through [the usual failure path](#ending). Only the prompting call tells how the turn ended. Its stop reason can be `cancelled` or another reason, or the call can raise a [fault](faults.md).
 
 Cancellation never closes the agent. If the agent ignores the request, the caller may [close the agent](#ending), ending all its sessions, then [load the session](#continuing-and-loading) by ID on another agent.
 
