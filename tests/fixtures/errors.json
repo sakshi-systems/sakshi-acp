@@ -1,0 +1,341 @@
+{
+ "_about": "Error answers by agent. 'recorded' ones were provoked against the pinned adapters, with paths and ids replaced by placeholders; 'source' ones are built as the adapters' published code builds them at the pinned versions. 'resets_at' is the reset time a quota fault must carry.",
+ "claude": [
+  {
+   "origin": "recorded",
+   "case": "network cut, after the agent's own retries",
+   "kind": "transient",
+   "error": {
+    "code": -32603,
+    "message": "Internal error: API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)",
+    "data": {
+     "errorKind": "server_error"
+    }
+   }
+  },
+  {
+   "origin": "recorded",
+   "case": "unknown session on load",
+   "kind": "other",
+   "error": {
+    "code": -32002,
+    "message": "Resource not found",
+    "data": {
+     "sessionId": "<session-id>"
+    }
+   }
+  },
+  {
+   "origin": "recorded",
+   "case": "working directory the agent cannot see",
+   "kind": "other",
+   "error": {
+    "code": -32602,
+    "message": "Invalid params: `cwd` does not exist on the machine running the agent: <closed-dir>",
+    "data": {
+     "cwd": "<closed-dir>"
+    }
+   }
+  },
+  {
+   "origin": "recorded",
+   "case": "login dropped with the user settings",
+   "kind": "other",
+   "error": {
+    "code": -32000,
+    "message": "Authentication required"
+   }
+  },
+  {
+   "origin": "recorded",
+   "case": "unknown model",
+   "kind": "other",
+   "error": {
+    "code": -32602,
+    "message": "Invalid params: Invalid value for config option model: no-such-model. Model 'no-such-model' not found"
+   }
+  },
+  {
+   "origin": "source",
+   "case": "usage limit",
+   "kind": "quota",
+   "error": {
+    "code": -32003,
+    "message": "Quota exceeded",
+    "data": {
+     "poolId": "plan",
+     "meterId": "seven_day",
+     "resetsAt": "2026-12-21T21:00:00.000Z",
+     "errorKind": "rate_limit",
+     "rateLimit": {
+      "status": "rejected",
+      "rateLimitType": "seven_day",
+      "resetsAt": 1797886800
+     }
+    }
+   },
+   "resets_at": "2026-12-21T21:00:00.000Z"
+  },
+  {
+   "origin": "source",
+   "case": "billing error",
+   "kind": "quota",
+   "error": {
+    "code": -32603,
+    "message": "Internal error",
+    "data": {
+     "errorKind": "billing_error"
+    }
+   }
+  },
+  {
+   "origin": "source",
+   "case": "account on hold",
+   "kind": "quota",
+   "error": {
+    "code": -32603,
+    "message": "Internal error",
+    "data": {
+     "errorKind": "account_on_hold"
+    }
+   }
+  },
+  {
+   "origin": "source",
+   "case": "overloaded",
+   "kind": "transient",
+   "error": {
+    "code": -32603,
+    "message": "Internal error",
+    "data": {
+     "errorKind": "overloaded"
+    }
+   }
+  },
+  {
+   "origin": "source",
+   "case": "rate limit short of the usage limit",
+   "kind": "transient",
+   "error": {
+    "code": -32603,
+    "message": "Internal error",
+    "data": {
+     "errorKind": "rate_limit"
+    }
+   }
+  },
+  {
+   "origin": "source",
+   "case": "authentication failed",
+   "kind": "other",
+   "error": {
+    "code": -32603,
+    "message": "Internal error",
+    "data": {
+     "errorKind": "authentication_failed"
+    }
+   }
+  },
+  {
+   "origin": "source",
+   "case": "transport lost",
+   "kind": "other",
+   "error": {
+    "code": -32603,
+    "message": "Internal error",
+    "data": {
+     "errorKind": "transport_lost"
+    }
+   }
+  },
+  {
+   "origin": "source",
+   "case": "output token limit",
+   "kind": "other",
+   "error": {
+    "code": -32603,
+    "message": "Internal error",
+    "data": {
+     "errorKind": "max_output_tokens"
+    }
+   }
+  }
+ ],
+ "codex": [
+  {
+   "origin": "recorded",
+   "case": "unknown session on load",
+   "kind": "other",
+   "error": {
+    "code": -32603,
+    "message": "Internal error",
+    "data": {
+     "details": "no rollout found for thread id <session-id>"
+    }
+   }
+  },
+  {
+   "origin": "recorded",
+   "case": "unknown model",
+   "kind": "other",
+   "error": {
+    "code": -32602,
+    "message": "Invalid params"
+   }
+  },
+  {
+   "origin": "source",
+   "case": "usage limit",
+   "kind": "quota",
+   "error": {
+    "code": -32003,
+    "message": "You've hit your usage limit.",
+    "data": {
+     "poolId": "codex",
+     "meterId": "primary",
+     "resetsAt": "2026-12-24T10:47:16.000Z"
+    }
+   },
+   "resets_at": "2026-12-24T10:47:16.000Z"
+  },
+  {
+   "origin": "source",
+   "case": "spend limit",
+   "kind": "quota",
+   "error": {
+    "code": -32003,
+    "message": "Spend limit reached.",
+    "data": {
+     "poolId": "credits"
+    }
+   },
+   "resets_at": null
+  },
+  {
+   "origin": "source",
+   "case": "server overloaded",
+   "kind": "transient",
+   "error": {
+    "code": -32603,
+    "message": "Codex turn failed.",
+    "data": {
+     "codexErrorInfo": "serverOverloaded"
+    }
+   }
+  },
+  {
+   "origin": "source",
+   "case": "rate limited",
+   "kind": "transient",
+   "error": {
+    "code": -32603,
+    "message": "Codex turn failed.",
+    "data": {
+     "codexErrorInfo": "rateLimitExceeded"
+    }
+   }
+  },
+  {
+   "origin": "source",
+   "case": "internal server error",
+   "kind": "transient",
+   "error": {
+    "code": -32603,
+    "message": "Codex turn failed.",
+    "data": {
+     "codexErrorInfo": "internalServerError"
+    }
+   }
+  },
+  {
+   "origin": "source",
+   "case": "unauthorized",
+   "kind": "other",
+   "error": {
+    "code": -32603,
+    "message": "Codex turn failed.",
+    "data": {
+     "codexErrorInfo": "unauthorized"
+    }
+   }
+  },
+  {
+   "origin": "source",
+   "case": "context window exceeded",
+   "kind": "other",
+   "error": {
+    "code": -32603,
+    "message": "Codex turn failed.",
+    "data": {
+     "codexErrorInfo": "contextWindowExceeded"
+    }
+   }
+  },
+  {
+   "origin": "recorded in a reconnect notice, posed here as an error",
+   "case": "stream disconnected, as a structured error info",
+   "kind": "other",
+   "error": {
+    "code": -32603,
+    "message": "Codex turn failed.",
+    "data": {
+     "codexErrorInfo": {
+      "responseStreamDisconnected": {
+       "httpStatusCode": null
+      }
+     }
+    }
+   }
+  }
+ ],
+ "hermes": [
+  {
+   "origin": "recorded",
+   "case": "unknown model",
+   "kind": "other",
+   "error": {
+    "code": -32603,
+    "message": "Internal error",
+    "data": {
+     "details": "model_resolution_failed"
+    }
+   }
+  },
+  {
+   "origin": "recorded",
+   "case": "unknown session on load",
+   "kind": "other",
+   "error": {
+    "code": -32603,
+    "message": "Internal error",
+    "data": {
+     "details": "not_found"
+    }
+   }
+  },
+  {
+   "origin": "recorded",
+   "case": "working directory the agent cannot see",
+   "kind": "other",
+   "error": {
+    "code": -32603,
+    "message": "Internal error",
+    "data": {
+     "details": "invalid_params"
+    }
+   }
+  },
+  {
+   "origin": "recorded",
+   "case": "gateway not running",
+   "kind": "other",
+   "error": {
+    "code": -32603,
+    "message": "Internal error",
+    "data": {
+     "details": "Gateway inaccessible: service_manager_unavailable"
+    }
+   }
+  }
+ ]
+}

@@ -1,0 +1,5 @@
+# ps -o pid=,ppid=,ruid=,lstart=,comm= with LC_ALL=C TZ=UTC, recorded at the same moment as linux-proc/; SC_CLK_TCK 100
+ 755748  755745  1002 Fri Dec 18 14:33:09 2026 timeout
+ 755749  755748  1002 Fri Dec 18 14:33:09 2026 python3
+ 755750  755749  1002 Fri Dec 18 14:33:09 2026 a) b (c
+ 755751  755749  1002 Fri Dec 18 14:33:09 2026 sleep
