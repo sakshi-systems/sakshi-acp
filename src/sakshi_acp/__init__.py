@@ -3,12 +3,12 @@
 from .agents import AGENTS
 from .processes import Ending, RunAs
 from .session import Agent, Session, start
-from .types import (Fault, FaultKind, Given, SakshiAcpError, StartRefused, ToolCall, TurnResult,
+from .types import (AgentNotEnded, Fault, FaultKind, Given, SakshiAcpError, StartRefused, ToolCall, TurnResult,
                     Unsettable)
 
 __version__ = "0.1.0"
 
 __all__ = [
-    "AGENTS", "Agent", "Ending", "Fault", "FaultKind", "Given", "RunAs", "SakshiAcpError", "Session",
+    "AGENTS", "Agent", "AgentNotEnded", "Ending", "Fault", "FaultKind", "Given", "RunAs", "SakshiAcpError", "Session",
     "StartRefused", "ToolCall", "TurnResult", "Unsettable", "start",
 ]

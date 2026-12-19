@@ -1,104 +1,180 @@
-"""The ending order: input, terminate, kill the found tree as the agent's user, then the started process."""
+"""Proof-based cleanup with controlled records, clocks and signals."""
+
+import signal
+import subprocess
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
-from sakshi_acp import processes
-from sakshi_acp.processes import Ending, RunAs, launch_argv, still_ours, tree_under
+from sakshi_acp import AgentNotEnded, Ending, RunAs, processes
+from sakshi_acp.platforms import ProcessRecord
 
-RUN_AS = RunAs(prefix=("sudo", "-n", "-u", "<user>", "-H", "--"), path="/opt/bin:/usr/bin:/bin", start_dir="/srv/agent")
-
-# The measured shape under a run-as prefix: the wrapper (100) holds the agent in its own group,
-# and each tool runs in a group of its own.
-TREE = [(100, 1, 100), (101, 100, 100), (102, 101, 100), (103, 102, 103), (104, 102, 104), (999, 1, 999)]
+RUN_AS = RunAs(prefix=("prefix", "--"), path="/usr/bin:/bin", start_dir="/srv/agent")
+RECORD = ProcessRecord(101, 100, 501, 1234, "agent")
 
 
-class FakeProcess:
-    def __init__(self, events, exits_on):
-        self.pid = 100
-        self.events = events
-        self.exits_on = exits_on
-        self.returncode = 0 if exits_on == "input" else None
+class Machine:
+    pid = 100
+    returncode = None
+
+    def __init__(self):
+        self.record = RECORD
+        self.events = []
+        self.now = 0.0
+        self.reap_timeout = False
+        self.exits_on = None
+        self.read_error = None
+        self.kill_error = None
 
     def poll(self):
+        self.events.append("poll")
         return self.returncode
+
+    def read(self, pid):
+        assert pid == RECORD.pid
+        assert self.events[-1] == "poll"
+        self.events.append("read")
+        if self.read_error:
+            raise self.read_error
+        return self.record
+
+    def close_input(self):
+        self.events.append("close-input")
+        if self.exits_on == "input":
+            self.record = None
 
     def terminate(self):
         self.events.append("terminate")
         if self.exits_on == "terminate":
-            self.returncode = -15
+            self.record = None
+        self.returncode = -15
 
-    def kill(self):
-        self.events.append("kill-started-process")
-        self.returncode = -9
+    def kill(self, pid, sig):
+        assert self.record == RECORD
+        assert self.events[-1] == "read"
+        assert (pid, sig) == (RECORD.pid, signal.SIGKILL)
+        self.events.append("kill")
+        if self.exits_on in ("kill", "race"):
+            self.record = None
+        if self.kill_error:
+            raise self.kill_error
 
-    def wait(self, timeout=None):
-        return self.returncode
+    def sleep(self, duration):
+        self.now += duration
+
+    def wait(self, *, timeout):
+        assert timeout == 5
+        self.events.append("reap")
+        if self.reap_timeout:
+            raise subprocess.TimeoutExpired("wrapper", timeout)
+
+    def end(self, run_as=None):
+        def retry():
+            self.end(run_as)
+
+        Ending(input_grace=0.2, term_grace=0.3).end(
+            self, self.close_input, run_as, self, RECORD, retry=retry)
+
+    def actions(self):
+        return [event for event in self.events if event not in ("poll", "read")]
 
 
 @pytest.fixture
 def machine(monkeypatch):
-    """The process table and the kills, as the ending sees them."""
-    state = {"events": [], "rows": list(TREE)}
-
-    def listing():
-        state["events"].append("list")
-        return list(state["rows"])
-
-    def kill_as(run_as, pids, groups):
-        state["events"].append(("kill-as", run_as.prefix, tuple(pids), tuple(groups)))
-        state["rows"] = [row for row in state["rows"] if row[0] not in pids]
-
-    monkeypatch.setattr(processes, "list_processes", listing)
-    monkeypatch.setattr(processes, "kill_as", kill_as)
-    monkeypatch.setattr(processes.time, "sleep", lambda seconds: None)
-    return state
+    machine = Machine()
+    monkeypatch.setattr(processes, "time", SimpleNamespace(monotonic=lambda: machine.now, sleep=machine.sleep))
+    monkeypatch.setattr(processes, "os", SimpleNamespace(kill=machine.kill))
+    return machine
 
 
-def end(state, exits_on):
-    process = FakeProcess(state["events"], exits_on)
-    Ending(input_grace=0.3, term_grace=0.3).end(process, lambda: state["events"].append("close-input"), RUN_AS)
-    return [e for e in state["events"] if isinstance(e, tuple)]
+@pytest.mark.parametrize(("exits_on", "signals"), [("input", []), ("terminate", ["terminate"])])
+def test_graceful_exit(machine, exits_on, signals):
+    machine.exits_on = exits_on
+    machine.end()
+    assert machine.actions() == ["close-input", *signals, "reap"]
 
 
-def test_a_hung_agent_is_killed_as_its_user_before_its_wrapper(machine):
-    kills = end(machine, exits_on=None)
-    assert kills == [("kill-as", RUN_AS.prefix, (101, 102, 103, 104), (103, 104))]
-    order = [e if isinstance(e, str) else e[0] for e in machine["events"] if e != "list"]
-    assert order == ["close-input", "terminate", "kill-as", "kill-started-process"]
-    assert machine["events"].index("list") < machine["events"].index("close-input")
+def test_a_live_child_is_killed_after_its_wrapper_exits(machine):
+    machine.exits_on = "kill"
+    machine.record = replace(RECORD, parent=1)
+    machine.end()
+    assert machine.actions() == ["close-input", "terminate", "kill", "reap"]
+    assert machine.now == pytest.approx(0.5)
 
 
-def test_an_agent_that_exits_on_its_input_closing_needs_no_signal(machine):
-    machine["rows"] = [(999, 1, 999)]
-    assert end(machine, exits_on="input") == []
-    assert "terminate" not in machine["events"] and "kill-started-process" not in machine["events"]
+def test_wrapper_already_reaped(machine):
+    machine.returncode = 0
+    machine.exits_on = "kill"
+    machine.end()
+    assert machine.actions() == ["close-input", "kill", "reap"]
 
 
-def test_survivors_of_a_wrapper_that_exited_are_still_killed_as_the_agents_user(machine):
-    kills = end(machine, exits_on="terminate")
-    assert kills == [("kill-as", RUN_AS.prefix, (101, 102, 103, 104), (103, 104))]
-    assert "kill-started-process" not in machine["events"]
+def test_reused_pid_proves_the_original_exited(machine):
+    machine.record = replace(RECORD, started=RECORD.started + 1)
+    machine.end()
+    assert machine.actions() == ["close-input", "reap"]
 
 
-def test_a_reused_process_id_is_left_alone():
-    found = [(101, 100, 100), (102, 101, 100), (103, 102, 103)]
-    now = [(101, 1, 100),          # orphaned agent, its group unchanged: still ours
-           (102, 101, 100),        # unchanged
-           (103, 1, 777)]          # the id now belongs to an unrelated process
-    assert still_ours(found, now, root=100) == [(101, 1, 100), (102, 101, 100)]
+def test_unreadable_identity_is_retriable(machine):
+    machine.read_error = PermissionError("unreadable identity")
+    with pytest.raises(AgentNotEnded, match="unreadable identity") as failure:
+        machine.end()
+    assert machine.actions() == ["close-input"]
+    machine.read_error = None
+    machine.exits_on = "input"
+    failure.value.close()
+    assert machine.actions()[-2:] == ["close-input", "reap"]
 
 
-def test_a_child_that_changed_its_group_is_kept_by_its_parent_chain():
-    found = [(101, 100, 100), (103, 101, 103)]
-    assert still_ours(found, [(101, 100, 100), (103, 101, 555)], root=100) == [(101, 100, 100), (103, 101, 555)]
+@pytest.mark.parametrize("disappears", [True, False])
+def test_kill_lookup_race_requires_fresh_evidence(machine, disappears):
+    machine.kill_error = ProcessLookupError()
+    if disappears:
+        machine.exits_on = "race"
+        machine.end()
+        assert machine.events[-4:] == ["kill", "poll", "read", "reap"]
+    else:
+        with pytest.raises(AgentNotEnded, match="timed out proving"):
+            machine.end()
 
 
-def test_the_tree_is_found_by_parent_links():
-    assert sorted(row[0] for row in tree_under(100, TREE)) == [101, 102, 103, 104]
+def test_kill_permission_denial(machine):
+    machine.kill_error = PermissionError("permission denied")
+    with pytest.raises(AgentNotEnded, match="permission denied"):
+        machine.end()
 
 
-def test_the_agent_starts_under_the_prefix_from_an_enterable_directory():
-    assert launch_argv(["hermes", "acp"], RUN_AS) == [
-        "sudo", "-n", "-u", "<user>", "-H", "--", "env", "PATH=/opt/bin:/usr/bin:/bin",
-        "/bin/sh", "-c", "cd /srv/agent && exec hermes acp"]
-    assert launch_argv(["codex-acp"], None) == ["codex-acp"]
+@pytest.mark.parametrize("outcome", ["success", "failure", "timeout"])
+def test_run_as_kill_uses_a_checked_bounded_helper(machine, monkeypatch, outcome):
+    def run(argv, *, timeout, check, stdout, stderr):
+        machine.events.append("helper")
+        assert argv == [*RUN_AS.prefix, "/bin/kill", "-KILL", str(RECORD.pid)]
+        assert timeout == 5 and check
+        if outcome == "failure":
+            raise subprocess.CalledProcessError(1, argv)
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(argv, timeout)
+        machine.record = None
+
+    monkeypatch.setattr(processes.subprocess, "run", run)
+    if outcome == "success":
+        machine.end(RUN_AS)
+        assert machine.actions() == ["close-input", "terminate", "helper", "reap"]
+    else:
+        with pytest.raises(AgentNotEnded, match="helper (exited|timed out)"):
+            machine.end(RUN_AS)
+        assert machine.actions() == ["close-input", "terminate", "helper"]
+
+
+def test_successful_kill_without_disappearance_times_out(machine):
+    with pytest.raises(AgentNotEnded, match="timed out proving"):
+        machine.end()
+    assert machine.now == pytest.approx(5.5)
+
+
+def test_wrapper_reap_is_bounded(machine):
+    machine.exits_on = "input"
+    machine.reap_timeout = True
+    with pytest.raises(AgentNotEnded, match="timed out reaping"):
+        machine.end()

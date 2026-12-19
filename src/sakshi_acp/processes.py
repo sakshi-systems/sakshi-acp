@@ -1,16 +1,24 @@
-"""Starting an agent process, optionally as another user, and ending every process it started."""
+"""Launching an agent and proving the recorded process has exited."""
 
 from __future__ import annotations
 
+import math
 import os
+import select
 import shlex
 import signal
 import subprocess
+import threading
 import time
+from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Callable, Mapping, Sequence
 
-ProcessRow = tuple[int, int, int]  # pid, parent pid, process group
+from .platforms import ProcessReaderProtocol, ProcessRecord
+from .types import AgentNotEnded, StartRefused
+
+LAUNCH_TIMEOUT = 5.0
+CLEANUP_TIMEOUT = 5.0
 
 
 @dataclass(frozen=True)
@@ -28,18 +36,49 @@ def launch_argv(command: Sequence[str], run_as: RunAs | None, agent_env: Mapping
     carried by the wrapper's ``env`` after ``PATH``, since the prefix resets the environment."""
     if run_as is None:
         return list(command)
-    wrapped = f"cd {shlex.quote(run_as.start_dir)} && exec {shlex.join(command)}"
+    wrapped = (
+        '[ ! -t 0 ] && [ ! -t 1 ] && [ -p /dev/fd/0 ] && [ -p /dev/fd/1 ] || exit 1\n'
+        f'CDPATH= cd {shlex.quote(run_as.start_dir)} || exit 1\n'
+        'printf "%s\\n" "$$" || exit 1\n'
+        # Read one byte at a time and inspect its hex value, including NUL.
+        'ack=start\n'
+        'while :; do\n'
+        '    set -- $(/bin/dd bs=1 count=1 2>/dev/null | /usr/bin/od -An -tx1)\n'
+        '    [ "$#" -eq 1 ] || exit 1\n'
+        '    case "$ack:$1" in\n'
+        '        start:67) ack=g ;;\n'
+        '        g:6f) ack=go ;;\n'
+        '        go:0a) break ;;\n'
+        '        *:0a) exit 1 ;;\n'
+        '        *) ack=invalid ;;\n'
+        '    esac\n'
+        'done\n'
+        f'exec {shlex.join(command)}'
+    )
     assignments = [f"{key}={value}" for key, value in _checked(agent_env).items()]
     return [*run_as.prefix, "env", f"PATH={run_as.path}", *assignments, "/bin/sh", "-c", wrapped]
 
 
-def spawn(command: Sequence[str], run_as: RunAs | None, agent_env: Mapping[str, str] | None) -> subprocess.Popen:
-    """Start the agent in a process group of its own. Without a prefix, the agent-process environment
-    is laid over the caller's."""
+def spawn(command: Sequence[str], run_as: RunAs | None, agent_env: Mapping[str, str] | None, *,
+          launch: Future[subprocess.Popen]) -> subprocess.Popen:
+    """Create and publish the handle together, outside the interruptible caller."""
     env = None if run_as is not None or not agent_env else {**os.environ, **_checked(agent_env)}
-    return subprocess.Popen(
-        launch_argv(command, run_as, agent_env), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL, text=True, bufsize=1, start_new_session=True, env=env)
+    argv = launch_argv(command, run_as, agent_env)
+
+    def create() -> None:
+        if not launch.set_running_or_notify_cancel():
+            return
+        try:
+            process = subprocess.Popen(
+                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, bufsize=1, start_new_session=True, env=env)
+        except BaseException as exc:
+            launch.set_exception(exc)
+        else:
+            launch.set_result(process)
+
+    threading.Thread(target=create, name="acp-launch").start()
+    return launch.result()
 
 
 def _checked(agent_env: Mapping[str, str] | None) -> dict[str, str]:
@@ -50,131 +89,213 @@ def _checked(agent_env: Mapping[str, str] | None) -> dict[str, str]:
     return env
 
 
-def list_processes() -> list[ProcessRow]:
-    out = subprocess.run(["ps", "-ax", "-o", "pid=,ppid=,pgid="], capture_output=True, text=True,
-                         check=True).stdout
-    rows = []
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) == 3 and all(part.isdigit() for part in parts):
-            rows.append((int(parts[0]), int(parts[1]), int(parts[2])))
-    return rows
+def _refuse_launch(message: str) -> StartRefused:
+    return StartRefused("launch", {"message": message})
 
 
-def tree_under(root: int, rows: Sequence[ProcessRow]) -> list[ProcessRow]:
-    """Every descendant of ``root``, found by parent links."""
-    children: dict[int, list[ProcessRow]] = {}
-    for row in rows:
-        children.setdefault(row[1], []).append(row)
-    found, todo = [], [root]
-    while todo:
-        for row in children.get(todo.pop(), []):
-            found.append(row)
-            todo.append(row[0])
-    return found
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _refuse_launch("timed out confirming the launch process")
+    return remaining
 
 
-def kill_as(run_as: RunAs | None, pids: Sequence[int], groups: Sequence[int]) -> None:
-    """KILL processes and process groups as the agent's own user."""
-    if not pids and not groups:
-        return
-    if run_as is None:
-        for pid in pids:
-            _signal(os.kill, pid)
-        for group in groups:
-            _signal(os.killpg, group)
-        return
-    targets = [str(pid) for pid in pids] + [f"-{group}" for group in groups]
-    subprocess.run([*run_as.prefix, "/bin/kill", "-KILL", *targets], capture_output=True)
+def _poll_for(fd: int, event: int) -> select.poll:
+    poller = select.poll()
+    poller.register(fd, event)
+    return poller
 
 
-def _signal(send: Callable[[int, int], None], target: int) -> None:
+def _ready(poller: select.poll, deadline: float) -> None:
+    if not poller.poll(math.ceil(_remaining(deadline) * 1000)):
+        raise _refuse_launch("timed out confirming the launch process")
+    _remaining(deadline)
+
+
+def _check_report_end(fd: int, poller: select.poll) -> None:
+    if poller.poll(0):
+        if os.read(fd, 1):
+            raise _refuse_launch("unexpected bytes after the PID report")
+        raise _refuse_launch("launch output closed before acknowledgment")
+
+
+def _reported_pid(fd: int, deadline: float) -> int:
+    poller = _poll_for(fd, select.POLLIN)
+    digits = bytearray()
+    while True:
+        _ready(poller, deadline)
+        byte = os.read(fd, 1)
+        if not byte:
+            raise _refuse_launch("launch output closed before a complete PID report")
+        if byte == b"\n":
+            break
+        if not b"0" <= byte <= b"9" or len(digits) == 10:
+            raise _refuse_launch("invalid PID report")
+        digits.extend(byte)
+    if not digits or (pid := int(digits)) == 0:
+        raise _refuse_launch("invalid PID report")
+    _check_report_end(fd, poller)
+    return pid
+
+
+def launch_record(process: subprocess.Popen, reader: ProcessReaderProtocol,
+                  deadline: float | None) -> ProcessRecord:
+    """Record a direct launch or verify the process waiting for acknowledgment."""
+    if deadline is None:
+        record = reader.read(process.pid)
+        if record is None or record.pid != process.pid or process.poll() is not None:
+            raise _refuse_launch("started process has no live identity")
+        return record
+
     try:
-        send(target, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
+        pid = _reported_pid(process.stdout.fileno(), deadline)
+        started = reader.read(process.pid)
+        _remaining(deadline)
+        if started is None or started.pid != process.pid or process.poll() is not None:
+            raise _refuse_launch("started process has no live identity")
+
+        candidate = started
+        if pid != started.pid:
+            children = reader.children(started.pid)
+            _remaining(deadline)
+            if len(children) != 1 or children[0].pid != pid or children[0].parent != started.pid:
+                raise _refuse_launch("reported PID does not identify the sole direct child")
+            candidate = children[0]
+        verified = reader.read(pid)
+        _remaining(deadline)
+        if verified is None or verified != candidate or (pid != started.pid and verified.parent != started.pid):
+            raise _refuse_launch("reported process changed during verification")
+        current = reader.read(started.pid)
+        _remaining(deadline)
+        if current != started or process.poll() is not None:
+            raise _refuse_launch("started process changed during verification")
+        output = process.stdout.fileno()
+        _check_report_end(output, _poll_for(output, select.POLLIN))
+        return verified
+    except StartRefused:
+        raise
+    except Exception:
+        raise _refuse_launch("could not read the launch report or verify its process") from None
+
+
+def acknowledge_launch(process: subprocess.Popen, deadline: float) -> None:
+    """Release the verified shell without leaving a nonblocking stream for ACP."""
+    try:
+        fd = process.stdin.fileno()
+        try:
+            os.set_blocking(fd, False)
+            _ready(_poll_for(fd, select.POLLOUT), deadline)
+            output = process.stdout.fileno()
+            _check_report_end(output, _poll_for(output, select.POLLIN))
+            if process.poll() is not None:
+                raise _refuse_launch("started process exited before acknowledgment")
+            _remaining(deadline)
+            if os.write(fd, b"go\n") != 3:
+                raise _refuse_launch("could not send a complete launch acknowledgment")
+        finally:
+            os.set_blocking(fd, True)
+    except (OSError, ValueError):
+        raise _refuse_launch("could not send the launch acknowledgment") from None
+
+
+def stop_unverified_launch(process: subprocess.Popen, input_grace: float, term_grace: float) -> None:
+    """Close the launch pipes and reap the owned child using its handle."""
+    try:
+        try:
+            process.stdin.close()
+        finally:
+            process.stdout.close()
+    finally:
+        if not _wait_started(process, input_grace):
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                pass
+            if not _wait_started(process, term_grace):
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                _reap(process)
+
+
+def _wait_started(process: subprocess.Popen, timeout: float) -> bool:
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False
+    return True
+
+
+def _reap(process: subprocess.Popen) -> None:
+    if not _wait_started(process, CLEANUP_TIMEOUT):
+        raise RuntimeError("timed out reaping the started process")
+
+
+def _agent_present(process: subprocess.Popen, reader: ProcessReaderProtocol, record: ProcessRecord) -> bool:
+    process.poll()
+    return reader.read(record.pid) == record
+
+
+def _wait_for_exit(process: subprocess.Popen, reader: ProcessReaderProtocol, record: ProcessRecord,
+                   grace: float) -> bool:
+    deadline = time.monotonic() + grace
+    while _agent_present(process, reader, record):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.1, remaining))
+    return True
+
+
+def _kill_agent(pid: int, run_as: RunAs | None) -> None:
+    if run_as is None:
+        os.kill(pid, signal.SIGKILL)
+        return
+    try:
+        subprocess.run([*run_as.prefix, "/bin/kill", "-KILL", str(pid)], check=True,
+                       timeout=CLEANUP_TIMEOUT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"run-as KILL helper exited with status {exc.returncode}") from None
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("run-as KILL helper timed out") from None
+    except OSError as exc:
+        raise RuntimeError(f"could not run the KILL helper (errno {exc.errno})") from None
 
 
 @dataclass
 class Ending:
-    """The measured order for ending an agent, with its two waits."""
+    """Wait after input closure and TERM before using KILL on the recorded process."""
 
     input_grace: float = 5.0
     term_grace: float = 5.0
 
-    def end(self, process: subprocess.Popen, close_input: Callable[[], None], run_as: RunAs | None) -> None:
-        """End the agent in the measured order.
-
-        1. Close its input and wait. 2. Terminate the started process and wait. 3. Kill, as the
-        agent's own user, every process found under the started process and every process group
-        among them. 4. Only then kill the started process. The tree is read while the started
-        process still stands: an agent whose wrapper died is no longer reachable through it.
-        """
-        found = tree_under(process.pid, list_processes())
-        close_input()
-        if not _wait(process, self.input_grace):
-            _terminate(process)
-            if not _wait(process, self.term_grace):
-                found += tree_under(process.pid, list_processes())
-        _kill_survivors(process, found, run_as)
-        if process.poll() is None:
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
+    def end(self, process: subprocess.Popen, close_input: Callable[[], None], run_as: RunAs | None,
+            reader: ProcessReaderProtocol, record: ProcessRecord, *, retry: Callable[[], None]) -> None:
         try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
+            if record.pid <= 0:
+                raise ValueError("recorded PID must be positive")
+            self._end(process, close_input, run_as, reader, record)
+        except Exception as exc:
+            raise AgentNotEnded(f"PID {record.pid}: {exc}", retry) from exc
 
-
-def still_ours(found: Sequence[ProcessRow], now: Sequence[ProcessRow], root: int) -> list[ProcessRow]:
-    """The found processes that still run as found: the same process group, or a parent chain that
-    still leads into what was found. A process id the system has since given to another process is
-    left out."""
-    found_pgid = {pid: pgid for pid, _, pgid in found}
-    known = set(found_pgid) | {root}
-    parent = {pid: ppid for pid, ppid, _ in now}
-    kept = []
-    for pid, ppid, pgid in now:
-        if pid not in found_pgid:
-            continue
-        if pgid == found_pgid[pid] or _leads_into(ppid, parent, known):
-            kept.append((pid, ppid, pgid))
-    return kept
-
-
-def _leads_into(pid: int, parent: dict[int, int], known: set[int]) -> bool:
-    seen = set()
-    while pid not in seen and pid > 1:
-        if pid in known:
-            return True
-        seen.add(pid)
-        pid = parent.get(pid, 0)
-    return False
-
-
-def _kill_survivors(process: subprocess.Popen, found: list[ProcessRow], run_as: RunAs | None) -> None:
-    survivors = still_ours(found, list_processes(), process.pid)
-    if not survivors:
-        return
-    pids = sorted({row[0] for row in survivors})
-    groups = sorted({row[2] for row in survivors if row[2] != process.pid})
-    kill_as(run_as, pids, groups)
-
-
-def _terminate(process: subprocess.Popen) -> None:
-    try:
-        process.terminate()
-    except ProcessLookupError:
-        pass
-
-
-def _wait(process: subprocess.Popen, grace: float) -> bool:
-    step, waited = 0.1, 0.0
-    while waited < grace:
-        if process.poll() is not None:
-            return True
-        time.sleep(step)
-        waited += step
-    return process.poll() is not None
+    def _end(self, process: subprocess.Popen, close_input: Callable[[], None], run_as: RunAs | None,
+             reader: ProcessReaderProtocol, record: ProcessRecord) -> None:
+        close_input()
+        if not _wait_for_exit(process, reader, record, self.input_grace):
+            if _agent_present(process, reader, record) and process.poll() is None:
+                try:
+                    process.terminate()
+                except ProcessLookupError:
+                    # The wrapper can disappear while its child stays alive.
+                    pass
+            if not _wait_for_exit(process, reader, record, self.term_grace):
+                if _agent_present(process, reader, record):
+                    try:
+                        _kill_agent(record.pid, run_as)
+                    except ProcessLookupError:
+                        # The signal result alone is not evidence that the recorded process is gone.
+                        pass
+                    if not _wait_for_exit(process, reader, record, CLEANUP_TIMEOUT):
+                        raise RuntimeError("timed out proving the recorded process exited")
+        _reap(process)

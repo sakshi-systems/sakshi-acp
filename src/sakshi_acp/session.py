@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import subprocess
 import threading
+import time
+from concurrent.futures import Future
 from typing import Any, Callable, Sequence
 
 from . import permissions
 from .agents import AgentProfile, profile
-from .processes import Ending, RunAs, spawn
-from .rpc import Connection, ConnectionClosed, RpcError
-from .types import Fault, Given, SakshiAcpError, StartRefused, ToolCall, TurnResult
+from .platforms import ProcessRecord, process_reader
+from .processes import (LAUNCH_TIMEOUT, Ending, RunAs, acknowledge_launch, launch_record, spawn,
+                        stop_unverified_launch)
+from .rpc import Connection, ConnectionClosed, RpcError, StdoutClaim
+from .types import AgentNotEnded, Fault, Given, SakshiAcpError, StartRefused, ToolCall, TurnResult
 
 UpdateHandler = Callable[[dict], None]
 PROTOCOL_VERSION = 1
@@ -22,7 +27,7 @@ def start(agent: str, *, run_as: RunAs | None = None, agent_env: dict[str, str] 
     ``command`` replaces the agent's usual start command. ``agent_env`` is the agent-process environment,
     the per-process configuration of the agent; it crosses a run-as prefix through the launch wrapper.
     """
-    return Agent(profile(agent), run_as=run_as, agent_env=agent_env, command=command, ending=ending or Ending())
+    return Agent(profile(agent), run_as=run_as, agent_env=agent_env, command=command, ending=Ending() if ending is None else ending)
 
 
 class Agent:
@@ -37,17 +42,51 @@ class Agent:
         self._sessions: dict[str, Session] = {}
         self._end_lock = threading.Lock()
         self._ended = False
-        self.process = spawn(command or agent_profile.command, run_as, agent_env)
-        self.connection = Connection(self.process, self._on_request, self._on_notification)
+        self._process_record: ProcessRecord | None = None
+        self._process_reader = process_reader()
+        self._stdout_claim = StdoutClaim()
+        self._launch: Future[subprocess.Popen] = Future()
+        initializing = False
         try:
+            self.process = spawn(command or agent_profile.command, run_as, agent_env, launch=self._launch)
+            deadline = time.monotonic() + LAUNCH_TIMEOUT if run_as is not None else None
+            self._process_record = launch_record(self.process, self._process_reader, deadline)
+            if deadline is not None:
+                acknowledge_launch(self.process, deadline)
+            self.connection = Connection(self.process, self._on_request, self._on_notification,
+                                         self._stdout_claim)
+            initializing = True
             self.info = self.connection.request("initialize", {
                 "protocolVersion": PROTOCOL_VERSION,
                 "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
                 "clientInfo": {"name": "sakshi-acp", "version": "0.1.0"},
             })
-        except RpcError as exc:
-            self.close()
-            raise StartRefused("initialize", exc.as_dict()) from None
+        except BaseException as exc:
+            try:
+                self.close()
+            except AgentNotEnded as cleanup:
+                raise cleanup from exc
+            except BaseException as cleanup:
+                raise AgentNotEnded(f"cleanup failed: {cleanup}", self.close) from exc
+            if initializing and isinstance(exc, RpcError):
+                raise StartRefused("initialize", exc.as_dict()) from None
+            raise
+
+    def _recover_launch(self) -> bool:
+        # Cancel before creation, or recover the worker's eventual child.
+        while True:
+            try:
+                if self._launch.cancel() or self._launch.exception() is not None:
+                    return False
+                self.process = self._launch.result()
+                return True
+            except KeyboardInterrupt:
+                continue
+
+    @property
+    def process_record(self) -> ProcessRecord | None:
+        """The original verified identity of the agent process."""
+        return self._process_record
 
     def __enter__(self) -> Agent:
         return self
@@ -91,12 +130,31 @@ class Agent:
         return session
 
     def close(self) -> None:
-        """End every process the agent started, in the order its ending states."""
+        """Close input and prove the recorded agent has exited."""
         with self._end_lock:
             if self._ended:
                 return
+            if not hasattr(self, "process") and not self._recover_launch():
+                self._ended = True
+                return
+            if self._process_record is None:
+                try:
+                    stop_unverified_launch(self.process,
+                                           getattr(self._ending, "input_grace", Ending.input_grace),
+                                           getattr(self._ending, "term_grace", Ending.term_grace))
+                except Exception as exc:
+                    raise AgentNotEnded(f"could not reap unverified launch: {exc}", self.close) from exc
+            else:
+                connection = getattr(self, "connection", None)
+                close_input = self.process.stdin.close if connection is None else connection.close_input
+                self._ending.end(self.process, close_input, self.run_as, self._process_reader,
+                                 self._process_record, retry=self.close)
+                if connection is None and self._stdout_claim.claim_for_cleanup():
+                    try:
+                        self.process.stdout.close()
+                    except Exception as exc:
+                        raise AgentNotEnded(f"could not close launch stdout: {exc}", self.close) from exc
             self._ended = True
-        self._ending.end(self.process, self.connection.close_input, self.run_as)
 
     def fault(self, error: RpcError, tool_calls: list[ToolCall]) -> Fault:
         return Fault(self.profile.fault_kind(error), error.as_dict(), tool_calls, self.profile.resets_at(error))

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 FaultKind = Literal["quota", "transient", "other"]
 PromptMode = Literal["replace", "append"]
@@ -46,6 +46,17 @@ class StartRefused(SakshiAcpError):
 
     def __str__(self) -> str:
         return f"{self.step} refused: {self.error.get('message')}"
+
+
+@dataclass
+class AgentNotEnded(SakshiAcpError):
+    """Cleanup failed. Call close to retry against the same launch state."""
+
+    diagnostic: str
+    close: Callable[[], None]
+
+    def __str__(self) -> str:
+        return self.diagnostic
 
 
 @dataclass

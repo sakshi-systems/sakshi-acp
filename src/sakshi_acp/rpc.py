@@ -6,7 +6,7 @@ import json
 import subprocess
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 RequestHandler = Callable[[str, dict], Any]
 NotificationHandler = Callable[[str, dict], None]
@@ -42,6 +42,28 @@ class _Pending:
     error: RpcError | None = None
 
 
+class StdoutClaim:
+    """Assign stdout to the reader or to startup cleanup."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._owner: Literal["reader", "cleanup"] | None = None
+
+    def claim_for_reader(self) -> bool:
+        with self._lock:
+            if self._owner is not None:
+                return False
+            self._owner = "reader"
+            return True
+
+    def claim_for_cleanup(self) -> bool:
+        with self._lock:
+            if self._owner == "reader":
+                return False
+            self._owner = "cleanup"
+            return True
+
+
 class Connection:
     """A JSON-RPC peer over a running process.
 
@@ -51,7 +73,7 @@ class Connection:
     """
 
     def __init__(self, process: subprocess.Popen, on_request: RequestHandler,
-                 on_notification: NotificationHandler) -> None:
+                 on_notification: NotificationHandler, stdout_claim: StdoutClaim | None = None) -> None:
         self.process = process
         self._on_request = on_request
         self._on_notification = on_notification
@@ -60,6 +82,8 @@ class Connection:
         self._pending: dict[int, _Pending] = {}
         self._next_id = 0
         self._closed = threading.Event()
+        # A one-shot claim lets startup cleanup race a delayed reader safely.
+        self._stdout_claim = stdout_claim if stdout_claim is not None else StdoutClaim()
         self._reader = threading.Thread(target=self._read, name="acp-reader", daemon=True)
         self._reader.start()
 
@@ -101,6 +125,8 @@ class Connection:
                 raise ConnectionClosed(None, f"cannot write to the agent: {exc}") from None
 
     def _read(self) -> None:
+        if not self._stdout_claim.claim_for_reader():
+            return
         try:
             for line in self.process.stdout:
                 try:
@@ -118,6 +144,7 @@ class Connection:
             for pending in waiting.values():
                 pending.error = ConnectionClosed(None, "the agent's output ended before its answer")
                 pending.done.set()
+            self.process.stdout.close()
 
     def _dispatch(self, message: dict) -> None:
         method = message.get("method")
