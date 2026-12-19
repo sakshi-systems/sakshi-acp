@@ -8,18 +8,15 @@ import select
 import shlex
 import signal
 import subprocess
-import threading
 import time
-from concurrent.futures import Future
 from dataclasses import dataclass
-from typing import Callable, Mapping, Sequence, TypeVar
+from typing import Callable, Mapping, Sequence
 
 from .platforms import ProcessReaderProtocol, ProcessRecord
 from .types import AgentNotEnded, StartRefused
 
 LAUNCH_TIMEOUT = 5.0
 CLEANUP_TIMEOUT = 5.0
-_LaunchResult = TypeVar("_LaunchResult")
 
 
 @dataclass(frozen=True)
@@ -41,60 +38,19 @@ def launch_argv(command: Sequence[str], run_as: RunAs | None, agent_env: Mapping
         '[ ! -t 0 ] && [ ! -t 1 ] && [ -p /dev/fd/0 ] && [ -p /dev/fd/1 ] || exit 1\n'
         f'CDPATH= cd {shlex.quote(run_as.start_dir)} || exit 1\n'
         'printf "%s\\n" "$$" || exit 1\n'
-        # Read one byte at a time and inspect its hex value, including NUL.
-        'ack=start\n'
-        'while :; do\n'
-        '    set -- $(/bin/dd bs=1 count=1 2>/dev/null | /usr/bin/od -An -tx1)\n'
-        '    [ "$#" -eq 1 ] || exit 1\n'
-        '    case "$ack:$1" in\n'
-        '        start:67) ack=g ;;\n'
-        '        g:6f) ack=go ;;\n'
-        '        go:0a) break ;;\n'
-        '        *:0a) exit 1 ;;\n'
-        '        *) ack=invalid ;;\n'
-        '    esac\n'
-        'done\n'
+        'IFS= read -r ack && [ "$ack" = go ] || exit 1\n'
         f'exec {shlex.join(command)}'
     )
     assignments = [f"{key}={value}" for key, value in _checked(agent_env).items()]
     return [*run_as.prefix, "env", f"PATH={run_as.path}", *assignments, "/bin/sh", "-c", wrapped]
 
 
-def spawn(command: Sequence[str], run_as: RunAs | None, agent_env: Mapping[str, str] | None, *,
-          launch: Future[subprocess.Popen]) -> subprocess.Popen:
-    """Create and publish the handle together, outside the interruptible caller."""
+def spawn(command: Sequence[str], run_as: RunAs | None, agent_env: Mapping[str, str] | None) -> subprocess.Popen:
     env = None if run_as is not None or not agent_env else {**os.environ, **_checked(agent_env)}
-    return _spawn_argv(launch_argv(command, run_as, agent_env), launch=launch, env=env,
-                       text=True, bufsize=1, capture=lambda process: process)
-
-
-def _spawn_argv(argv: Sequence[str], *, launch: Future[_LaunchResult], env: Mapping[str, str] | None,
-                text: bool, bufsize: int, capture: Callable[[subprocess.Popen], _LaunchResult]) -> _LaunchResult:
-    def create() -> None:
-        if not launch.set_running_or_notify_cancel():
-            return
-        try:
-            process = subprocess.Popen(
-                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                text=text, bufsize=bufsize, start_new_session=True, env=env)
-        except BaseException as exc:
-            launch.set_exception(exc)
-        else:
-            launch.set_result(capture(process))
-
-    threading.Thread(target=create, name="acp-launch").start()
-    return launch.result()
-
-
-def _recover_launch(launch: Future[_LaunchResult]) -> _LaunchResult | None:
-    """Cancel before creation or retain ownership until the worker publishes its result."""
-    while True:
-        try:
-            if launch.cancel() or launch.exception() is not None:
-                return None
-            return launch.result()
-        except KeyboardInterrupt:
-            continue
+    return subprocess.Popen(
+        launch_argv(command, run_as, agent_env),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, bufsize=1, start_new_session=True, env=env)
 
 
 def _checked(agent_env: Mapping[str, str] | None) -> dict[str, str]:

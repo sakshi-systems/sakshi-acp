@@ -2,19 +2,17 @@
 
 from __future__ import annotations
 
-import subprocess
 import threading
 import time
-from concurrent.futures import Future
 from copy import deepcopy
 from typing import Any, Callable, Sequence, cast
 
 from . import permissions
 from .agents import AgentProfile, profile
 from .platforms import ProcessRecord, process_reader
-from .processes import (LAUNCH_TIMEOUT, Ending, RunAs, _recover_launch, acknowledge_launch, launch_record, spawn,
+from .processes import (LAUNCH_TIMEOUT, Ending, RunAs, acknowledge_launch, launch_record, spawn,
                         stop_unverified_launch)
-from .rpc import Connection, RpcError, StdoutClaim
+from .rpc import Connection, RpcError
 from .types import AgentNotEnded, Fault, Given, StartRefused, ToolCall, TurnResult
 
 UpdateHandler = Callable[[dict], None]
@@ -45,18 +43,16 @@ class Agent:
         self._ended = False
         self._process_record: ProcessRecord | None = None
         self._process_reader = process_reader()
-        self._stdout_claim = StdoutClaim()
-        self._launch: Future[subprocess.Popen] = Future()
         initializing = False
         try:
-            self.process = spawn(command or agent_profile.command, run_as, agent_env, launch=self._launch)
+            self.process = spawn(command or agent_profile.command, run_as, agent_env)
             deadline = time.monotonic() + LAUNCH_TIMEOUT if run_as is not None else None
             self._process_record = launch_record(self.process, self._process_reader, deadline)
             if deadline is not None:
                 acknowledge_launch(self.process, deadline)
             self.connection = Connection(self.process, self._on_request, self._on_notification,
-                                         self._stdout_claim, start_workers=False)
-            self.connection._start_workers()
+                                         start_workers=False)
+            self.connection.start_workers()
             initializing = True
             self.info = self.connection.request("initialize", {
                 "protocolVersion": PROTOCOL_VERSION,
@@ -64,6 +60,8 @@ class Agent:
                 "clientInfo": {"name": "sakshi-acp", "version": "0.1.0"},
             })
         except BaseException as exc:
+            if not hasattr(self, "process"):
+                raise
             try:
                 self.close()
             except AgentNotEnded as cleanup:
@@ -73,13 +71,6 @@ class Agent:
             if initializing and isinstance(exc, RpcError):
                 raise StartRefused("initialize", exc.as_dict()) from None
             raise
-
-    def _recover_launch(self) -> bool:
-        process = _recover_launch(self._launch)
-        if process is None:
-            return False
-        self.process = process
-        return True
 
     @property
     def process_record(self) -> ProcessRecord | None:
@@ -134,7 +125,7 @@ class Agent:
         with self._end_lock:
             if self._ended:
                 return
-            if not hasattr(self, "process") and not self._recover_launch():
+            if not hasattr(self, "process"):
                 self._ended = True
                 return
             if self._process_record is None:
@@ -149,11 +140,13 @@ class Agent:
                 close_input = self.process.stdin.close if connection is None else connection.close_input
                 self._ending.end(self.process, close_input, self.run_as, self._process_reader,
                                  self._process_record, retry=self.close)
-                if self._stdout_claim.claim_for_cleanup():
-                    try:
+                try:
+                    if connection is None:
                         self.process.stdout.close()
-                    except Exception as exc:
-                        raise AgentNotEnded(f"could not close launch stdout: {exc}", self.close) from exc
+                    else:
+                        connection.close_stdout()
+                except Exception as exc:
+                    raise AgentNotEnded(f"could not close launch stdout: {exc}", self.close) from exc
             self._ended = True
 
     def fault(self, error: RpcError, tool_calls: list[ToolCall]) -> Fault:

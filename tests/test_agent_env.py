@@ -56,9 +56,8 @@ def test_a_malformed_name_is_refused(name):
         launch_argv(["codex-acp"], run_as, {name: "1"})
 
 
-@pytest.mark.parametrize("reply", [b"go\nqueued ACP\n", b"go", b" go\n", b"go \n", b"go\r\n",
-                                   b"g\0o\n", b"go\0\n", b"g\\o\n", b"\n", b""])
-def test_shell_acknowledgment_preserves_exact_bytes_and_quoting(tmp_path, reply):
+@pytest.mark.parametrize("reply", ["go\nqueued ACP\n", "go", " go\n", "go \n", "go\r\n", "g\\o\n", "\n", ""])
+def test_shell_acknowledgment_preserves_queued_input_and_quoting(tmp_path, reply):
     cwd = tmp_path / "working dir's path"
     cwd.mkdir()
     marker = cwd / "command marker"
@@ -69,23 +68,23 @@ def test_shell_acknowledgment_preserves_exact_bytes_and_quoting(tmp_path, reply)
     argv = launch_argv(command, run_as)
     assert argv[-1].endswith(f"exec {shlex.join(command)}")
     assert launch_argv(command, None) == command
-    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as shell:
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as shell:
         try:
             output, _ = shell.communicate(reply, timeout=3)
         finally:
             if shell.poll() is None:
                 shell.kill()
                 shell.wait(timeout=3)
-    report, queued = output.split(b"\n", 1)
-    assert report == str(shell.pid).encode("ascii")
-    if reply.startswith(b"go\n"):
+    report, queued = output.split("\n", 1)
+    assert report == str(shell.pid)
+    if reply.startswith("go\n"):
         assert shell.returncode == 0
         assert marker.read_text() == literal
-        assert queued == b"queued ACP\n"
+        assert queued == "queued ACP\n"
     else:
         assert shell.returncode != 0
         assert not marker.exists()
-        assert queued == b""
+        assert queued == ""
 
 
 @pytest.mark.parametrize("stream", ["stdin", "stdout"])

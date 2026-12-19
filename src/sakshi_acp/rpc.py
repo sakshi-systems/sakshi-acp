@@ -64,28 +64,6 @@ class _Frame:
     error: ConnectionClosed | None = None
 
 
-class StdoutClaim:
-    """Assign stdout to the reader or to startup cleanup."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._owner: Literal["reader", "cleanup"] | None = None
-
-    def claim_for_reader(self) -> bool:
-        with self._lock:
-            if self._owner is not None:
-                return False
-            self._owner = "reader"
-            return True
-
-    def claim_for_cleanup(self) -> bool:
-        with self._lock:
-            if self._owner == "reader":
-                return False
-            self._owner = "cleanup"
-            return True
-
-
 class Connection:
     """A JSON-RPC peer over a running process.
 
@@ -95,8 +73,7 @@ class Connection:
     """
 
     def __init__(self, process: subprocess.Popen, on_request: RequestHandler,
-                 on_notification: NotificationHandler, stdout_claim: StdoutClaim | None = None,
-                 *, start_workers: bool = True) -> None:
+                 on_notification: NotificationHandler, *, start_workers: bool = True) -> None:
         self.process = process
         self._on_request = on_request
         self._on_notification = on_notification
@@ -109,22 +86,20 @@ class Connection:
         self._failure: str | None = None
         self._stdin_fd: int | None = None
         self._pipe_buf: int | None = None
-        # A one-shot claim lets startup cleanup race a delayed reader safely.
-        self._stdout_claim = stdout_claim if stdout_claim is not None else StdoutClaim()
+        self._stdout_owner: Literal["reader", "cleanup"] | None = None
         self._reader = threading.Thread(target=self._read, name="acp-reader", daemon=True)
         self._writer = threading.Thread(target=self._write, name="acp-writer", daemon=True)
         if start_workers:
             try:
-                self._start_workers()
+                self.start_workers()
             except BaseException:
                 try:
                     self.close_input()
                 finally:
-                    if self._stdout_claim.claim_for_cleanup():
-                        self.process.stdout.close()
+                    self.close_stdout()
                 raise
 
-    def _start_workers(self) -> None:
+    def start_workers(self) -> None:
         with self._lock:
             self._check_open()
             fd = self.process.stdin.fileno()
@@ -247,6 +222,14 @@ class Connection:
     def close_input(self) -> None:
         self._terminate("the agent's input was closed")
 
+    def close_stdout(self) -> None:
+        """Close stdout if the reader has not taken responsibility for it."""
+        with self._lock:
+            if self._stdout_owner == "reader":
+                return
+            self._stdout_owner = "cleanup"
+        self.process.stdout.close()
+
     def _check_open(self) -> None:
         if self._failure is not None:
             raise ConnectionClosed(None, self._failure)
@@ -327,8 +310,9 @@ class Connection:
 
     def _read(self) -> None:
         with self._lock:
-            if not self._stdout_claim.claim_for_reader():
+            if self._stdout_owner is not None:
                 return
+            self._stdout_owner = "reader"
             terminal = self._failure is not None
         try:
             if terminal:

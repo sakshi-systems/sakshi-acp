@@ -712,43 +712,6 @@ def test_initialization_refusal_is_translated_after_reaping(launch):
     assert launch.process.returncode is not None
 
 
-@pytest.mark.parametrize("retry_cleanup", [False, True])
-def test_interrupt_after_spawn_retains_the_process_handle(launch, monkeypatch, retry_cleanup):
-    retained_spawn = session.spawn
-    stop_unverified = session.stop_unverified_launch
-    interrupt = KeyboardInterrupt("interrupted at the spawn handoff")
-    attempts = []
-
-    def interrupt_after_spawn(*args, **kwargs):
-        process = retained_spawn(*args, **kwargs)
-        wait_for((launch.directory / "ready").exists, "hung agent did not become ready")
-        assert launch.alive(launch.records[process.pid])
-        raise interrupt
-
-    def stop(process, *args):
-        attempts.append(process)
-        if retry_cleanup and len(attempts) == 1:
-            raise RuntimeError("first cleanup failed")
-        stop_unverified(process, *args)
-
-    monkeypatch.setattr(session, "spawn", interrupt_after_spawn)
-    monkeypatch.setattr(session, "stop_unverified_launch", stop)
-    failed = launch.start(launch.program("hung")).join()
-    process = launch.process
-    assert attempts == [process]
-    if retry_cleanup:
-        assert isinstance(failed.error, sakshi_acp.AgentNotEnded)
-        assert failed.error.__cause__ is interrupt
-        assert launch.alive(launch.records[process.pid])
-        failed.error.close()
-        assert attempts == [process, process]
-    else:
-        assert failed.error is interrupt
-    assert process.returncode is not None
-    assert process.stdin.closed and process.stdout.closed
-    assert not launch.alive(launch.records[process.pid])
-
-
 def test_process_record_cannot_be_replaced_or_cleared(launch):
     agent = launch.start(launch.scripted_command()).result()
     record = agent.process_record
@@ -765,84 +728,7 @@ def test_process_record_cannot_be_replaced_or_cleared(launch):
     assert not launch.alive(record)
 
 
-def test_interrupt_before_launch_claim_cancels_late_worker(launch, monkeypatch):
-    interrupt = KeyboardInterrupt()
-    delayed = []
-
-    class DelayedThread:
-        def __init__(self, *, target, name):
-            delayed.append(target)
-
-        def start(self):
-            raise interrupt
-
-    monkeypatch.setattr(processes, "threading", SimpleNamespace(Thread=DelayedThread))
-    calls = []
-    monkeypatch.setattr(processes, "subprocess", SimpleNamespace(
-        Popen=lambda *a, **kw: calls.append(a), PIPE=-1, DEVNULL=-3))
-    failed = launch.start(launch.scripted_command()).join()
-    assert failed.error is interrupt
-    delayed.pop()()
-    assert not calls
-
-
-@pytest.mark.parametrize("retry", [False, True])
-def test_interrupt_during_creation_waits_for_publication(launch, monkeypatch, retry):
-    interrupt = KeyboardInterrupt()
-    created = threading.Event()
-    publish = threading.Event()
-    children = []
-    original_stop = session.stop_unverified_launch
-    attempts = []
-
-    class InterruptedLaunch(session.Future):
-        def set_result(self, child):
-            children.append(child)
-            created.set()
-            publish.wait(WAIT)
-            super().set_result(child)
-
-        def result(self, *args, **kwargs):
-            if not self.done():
-                assert created.wait(WAIT)
-                raise interrupt
-            return super().result(*args, **kwargs)
-
-        def cancel(self):
-            cancelled = super().cancel()
-            publish.set()
-            return cancelled
-
-    def stop(child, *args):
-        attempts.append(child)
-        if retry and len(attempts) == 1:
-            raise RuntimeError("retry cleanup")
-        original_stop(child, *args)
-
-    monkeypatch.setattr(session, "Future", InterruptedLaunch)
-    monkeypatch.setattr(session, "stop_unverified_launch", stop)
-    try:
-        failed = launch.start(launch.scripted_command()).join()
-        child, = children
-        assert attempts == [child]
-        if retry:
-            assert isinstance(failed.error, sakshi_acp.AgentNotEnded)
-            assert failed.error.__cause__ is interrupt
-            failed.error.close()
-            assert attempts == [child, child]
-        else:
-            assert failed.error is interrupt
-        assert child.returncode is not None
-        assert child.stdin.closed and child.stdout.closed
-    finally:
-        publish.set()
-        for child in children:
-            child.stdin.close()
-            child.wait(timeout=WAIT)
-            child.stdout.close()
-
-
-def test_launch_worker_preserves_creation_failure(launch):
+def test_spawn_preserves_creation_failure(launch):
     failed = launch.start([str(launch.directory / "missing")]).join()
     assert isinstance(failed.error, FileNotFoundError)
     assert launch.process is None
@@ -854,60 +740,6 @@ def test_reader_closes_stdout_after_agent_close(launch):
     agent.connection._reader.join(WAIT)
     assert not agent.connection._reader.is_alive()
     assert agent.process.stdout.closed
-
-
-@pytest.mark.parametrize("reader_first", [False, True])
-def test_interrupt_at_reader_start_has_one_stdout_owner(launch, monkeypatch, reader_first):
-    interrupt = KeyboardInterrupt()
-    started_reading = threading.Event()
-    release = threading.Event()
-    closes = []
-    threads = []
-    streams = []
-    original_start = threading.Thread.start
-    original_read = Connection._read
-
-    def read(connection):
-        if not reader_first:
-            release.wait(WAIT)
-        original_read(connection)
-
-    def start(thread):
-        if thread.name != "acp-reader":
-            return original_start(thread)
-        stream = launch.process.stdout
-        streams.append(stream)
-
-        class Output:
-            def __iter__(self):
-                started_reading.set()
-                return iter(stream)
-
-            def close(self):
-                closes.append(threading.current_thread())
-                stream.close()
-
-        launch.process.stdout = Output()
-        threads.append(thread)
-        original_start(thread)
-        if reader_first:
-            assert started_reading.wait(WAIT)
-        raise interrupt
-
-    monkeypatch.setattr(Connection, "_read", read)
-    monkeypatch.setattr(threading.Thread, "start", start)
-    try:
-        failed = launch.start(launch.scripted_command()).join()
-        assert failed.error is interrupt
-    finally:
-        release.set()
-        for thread in threads:
-            thread.join(WAIT)
-        if streams:
-            launch.process.stdout = streams[0]
-    assert closes == [threads[0] if reader_first else failed.thread]
-    assert streams[0].closed
-    assert started_reading.is_set() == reader_first
 
 
 def test_reader_wakes_pending_request_before_closing_stdout(launch):
@@ -953,44 +785,9 @@ def test_reader_wakes_pending_request_before_closing_stdout(launch):
             assert not connection._reader.is_alive() and not connection._writer.is_alive()
 
 
-@pytest.mark.parametrize("method", ["exception", "result"])
-def test_second_interrupt_while_recovering_launch_handle(launch, monkeypatch, method):
-    first = KeyboardInterrupt("spawn handoff interrupted")
-    second = KeyboardInterrupt("launch recovery interrupted")
-    spawn = session.spawn
-    injections = []
-
-    class InterruptedRecovery(session.Future):
-        def exception(self, *args, **kwargs):
-            if method == "exception" and launch.process is not None and not injections:
-                injections.append(second)
-                raise second
-            return super().exception(*args, **kwargs)
-
-        def result(self, *args, **kwargs):
-            if method == "result" and launch.process is not None and not injections:
-                injections.append(second)
-                raise second
-            return super().result(*args, **kwargs)
-
-    def interrupt_after_publication(*args, **kwargs):
-        process = spawn(*args, **kwargs)
-        assert launch.alive(launch.records[process.pid])
-        raise first
-
-    monkeypatch.setattr(session, "Future", InterruptedRecovery)
-    monkeypatch.setattr(session, "spawn", interrupt_after_publication)
-    failed = launch.start(launch.program("hung")).join()
-    assert injections == [second]
-    assert failed.error is first
-    assert launch.process.returncode is not None
-    assert launch.process.stdin.closed and launch.process.stdout.closed
-    assert not launch.alive(launch.records[launch.process.pid])
-
-
 def test_cleanup_retries_stdout_close_without_admitting_a_delayed_reader(launch, monkeypatch):
-    startup_interrupt = KeyboardInterrupt("reader startup interrupted")
-    close_interrupt = KeyboardInterrupt("stdout close interrupted")
+    startup_error = RuntimeError("reader startup failed")
+    close_error = OSError("stdout close failed")
     release = threading.Event()
     reader_threads = []
     streams = []
@@ -1017,13 +814,13 @@ def test_cleanup_retries_stdout_close_without_admitting_a_delayed_reader(launch,
             def close(self):
                 closes.append(threading.current_thread())
                 if len(closes) == 1:
-                    raise close_interrupt
+                    raise close_error
                 stream.close()
 
         launch.process.stdout = Output()
         reader_threads.append(thread)
         original_start(thread)
-        raise startup_interrupt
+        raise startup_error
 
     monkeypatch.setattr(Connection, "_read", read)
     monkeypatch.setattr(threading.Thread, "start", start)
@@ -1031,8 +828,8 @@ def test_cleanup_retries_stdout_close_without_admitting_a_delayed_reader(launch,
         failed = launch.start(launch.scripted_command()).join()
         stream, = streams
         assert isinstance(failed.error, sakshi_acp.AgentNotEnded)
-        assert failed.error.__cause__ is startup_interrupt
-        assert "stdout close interrupted" in str(failed.error)
+        assert failed.error.__cause__ is startup_error
+        assert "stdout close failed" in str(failed.error)
         assert not stream.closed
         assert launch.process.returncode is not None
         release.set()
@@ -1052,37 +849,23 @@ def test_cleanup_retries_stdout_close_without_admitting_a_delayed_reader(launch,
             launch.process.stdout = streams[0]
 
 
-@pytest.mark.parametrize("worker_name, entry", [("acp-writer", "_write"), ("acp-reader", "_read")])
-@pytest.mark.parametrize("interrupted", [False, True])
-def test_worker_start_failure_ends_owned_connection(launch, monkeypatch, worker_name, entry, interrupted):
-    error = KeyboardInterrupt("worker startup interrupted") if interrupted else RuntimeError("worker startup failed")
-    release = threading.Event()
-    threads = []
+@pytest.mark.parametrize("worker_name", ["acp-writer", "acp-reader"])
+def test_worker_start_failure_ends_owned_connection(launch, monkeypatch, worker_name):
+    error = RuntimeError("worker startup failed")
     connections = []
     original_start = threading.Thread.start
-    original_entry = getattr(Connection, entry)
-    start_workers = Connection._start_workers
+    start_workers = Connection.start_workers
 
     def start(connection):
         connections.append(connection)
         start_workers(connection)
 
-    def delayed_entry(connection):
-        assert release.wait(WAIT)
-        original_entry(connection)
-
     def start_thread(thread):
         if thread.name == worker_name:
-            if interrupted:
-                original_start(thread)
-                threads.append(thread)
             raise error
         original_start(thread)
-        if thread.name in ("acp-writer", "acp-reader"):
-            threads.append(thread)
 
-    monkeypatch.setattr(Connection, "_start_workers", start)
-    monkeypatch.setattr(Connection, entry, delayed_entry)
+    monkeypatch.setattr(Connection, "start_workers", start)
     monkeypatch.setattr(threading.Thread, "start", start_thread)
     try:
         failed = launch.start(launch.scripted_command()).join()
@@ -1092,34 +875,10 @@ def test_worker_start_failure_ends_owned_connection(launch, monkeypatch, worker_
         assert launch.process.returncode is not None
         assert launch.process.stdin.closed and launch.process.stdout.closed
     finally:
-        release.set()
-        for thread in threads:
-            thread.join(WAIT)
-            assert not thread.is_alive()
-
-
-@pytest.mark.parametrize("published", [False, True])
-def test_interrupted_connection_handoff_cleans_up_before_workers_start(launch, monkeypatch, published):
-    interrupt = KeyboardInterrupt("connection handoff interrupted")
-    connections = []
-    original = session.Agent.__setattr__
-
-    def set_attribute(agent, name, value):
-        if name != "connection":
-            return original(agent, name, value)
-        connections.append(value)
-        if published:
-            original(agent, name, value)
-        raise interrupt
-
-    monkeypatch.setattr(session.Agent, "__setattr__", set_attribute)
-    failed = launch.start(launch.scripted_command()).join()
-    assert failed.error is interrupt
-    connection, = connections
-    assert connection.closed == published
-    assert connection._reader.ident is None and connection._writer.ident is None
-    assert launch.process.returncode is not None
-    assert launch.process.stdin.closed and launch.process.stdout.closed
+        for connection in connections:
+            if connection._writer.ident is not None:
+                connection._writer.join(WAIT)
+                assert not connection._writer.is_alive()
 
 
 def test_startup_cleanup_retries_interrupted_input_close(launch, monkeypatch):
