@@ -6,7 +6,7 @@ import threading
 import pytest
 
 import sakshi_acp
-from sakshi_acp import Agent, CancelNotSent, Fault, Given, SakshiAcpError, Session, rpc
+from sakshi_acp import Agent, CancelNotSent, Fault, Given, SakshiAcpError, Session, StartRefused, rpc
 from sakshi_acp.session import _Turn
 
 from pipe_peer import PROGRESS, WAIT, isolated, pipe_peer, request_frame
@@ -18,11 +18,12 @@ TOOL_FIELDS = ("call-1", "Read", "read", "Read notes", "in_progress")
 
 
 @contextmanager
-def agent_peer(monkeypatch):
+def agent_peer(monkeypatch, profile="codex"):
     agent = Agent.__new__(Agent)
-    agent.profile = sakshi_acp.AGENTS["codex"]
+    agent.profile = sakshi_acp.AGENTS[profile]
     agent.quota = None
     agent._sessions = {}
+    agent._sessions_lock = threading.Lock()
     closes, waits, reader_errors = [], [], []
     marker = threading.Event()
     read = rpc.Connection._read
@@ -64,7 +65,8 @@ def agent_peer(monkeypatch):
 
 def handle(agent, session_id="main", callback=None, given=Given()):
     session = Session(agent, session_id, given, callback)
-    agent._sessions[session_id] = session
+    with agent._sessions_lock:
+        agent._sessions[session_id] = session
     return session
 
 
@@ -115,6 +117,168 @@ def fence(peer):
         frames.append(frame)
     worker.result()
     return frames
+
+
+def setup_session(peer, agent, operation, session_id, **kwargs):
+    def start():
+        if operation == "load":
+            return agent.load_session(session_id, "/work", model="provider:model", effort="low", **kwargs)
+        return agent.new_session("/work", model="provider:model", effort="low", **kwargs)
+
+    return peer.run(start)
+
+
+def setup_request(peer, method, **params):
+    frame = peer.frame()
+    assert frame == request_frame(frame["id"], method, params)
+    return frame["id"]
+
+
+def finish_settings(peer, session_id):
+    for option, value in (("model", "provider:model"), ("reasoning_effort", "low")):
+        request_id = setup_request(peer, "session/set_config_option", sessionId=session_id,
+                                   configId=option, value=value)
+        peer.send(id=request_id, result=None)
+
+
+def ask_about_edit(peer, session_id, decision):
+    peer.send(id="edit-permission", method="session/request_permission", params={
+        "sessionId": session_id, "toolCall": {"kind": "edit"},
+        "options": [{"kind": "allow_once", "optionId": "allow"},
+                    {"kind": "reject_once", "optionId": "reject"}],
+    })
+    assert peer.frame() == {"jsonrpc": "2.0", "id": "edit-permission",
+                            "result": {"outcome": {"outcome": "selected", "optionId": decision}}}
+
+
+@pytest.mark.parametrize("operation", ["load", "new"])
+@isolated
+def test_first_registration_owns_replay_and_configuration(monkeypatch, operation):
+    class CustomSessionId(str):
+        def __hash__(self):
+            return int(hash(str.__str__(self)) == 0)
+
+        def __str__(self):
+            return "different text"
+
+    owner_updates, contender_updates, sibling_updates = [], [], []
+    session_id = " session "
+    with agent_peer(monkeypatch, "hermes") as (peer, agent, marker, _, _, _):
+        sibling = handle(agent, "session", callback=sibling_updates.append)
+        first = setup_session(peer, agent, operation, CustomSessionId(session_id), given=Given(denied_tools=("edit",)),
+                              on_update=owner_updates.append)
+        params = {"cwd": "/work", "mcpServers": []}
+        if operation == "load":
+            params["sessionId"] = session_id
+        initial_request = setup_request(peer, f"session/{operation}", **params)
+        if operation == "new":
+            peer.send(id=initial_request, result={"sessionId": session_id})
+            mode_request = setup_request(peer, "session/set_mode", sessionId=session_id, modeId="default")
+
+        # Keep the first request pending until the collision and routing checks finish.
+        # The peer closes input during teardown, releasing either pending setup on failure.
+        contender = setup_session(peer, agent, operation, session_id, on_update=contender_updates.append)
+        if operation == "new":
+            new_request = setup_request(peer, "session/new", cwd="/work", mcpServers=[])
+            peer.send(id=new_request, result={"sessionId": session_id})
+        with pytest.raises(StartRefused) as refused:
+            contender.result()
+        assert refused.value.step == f"session/{operation}"
+        assert fence(peer) == []
+
+        if operation == "load":
+            peer.send(method="session/update", params={"sessionId": session_id, "update": chunk("replay")})
+            ask_about_edit(peer, session_id, "reject")
+            peer.send(id=initial_request, result=None)
+            mode_request = setup_request(peer, "session/set_mode", sessionId=session_id, modeId="default")
+
+        for invalid_id in ({}, {"sessionId": "unknown"}, {"sessionId": []}, {"sessionId": ""}):
+            peer.send(method="session/update", params={**invalid_id, "update": chunk("unowned")})
+        peer.send(method="session/update", params=["invalid"])
+        peer.send(id="malformed-permission", method="session/request_permission", params=["invalid"])
+        assert peer.frame() == {"jsonrpc": "2.0", "id": "malformed-permission",
+                                "result": {"outcome": {"outcome": "cancelled"}}}
+        peer.send(method="session/update", params={"sessionId": session_id, "update": chunk("configuring")})
+        update(peer, sibling, chunk("sibling"))
+        assert checkpoint(peer, marker)
+        ask_about_edit(peer, session_id, "reject")
+        ask_about_edit(peer, sibling.id, "allow")
+        peer.send(id=mode_request, result=None)
+        finish_settings(peer, session_id)
+        registered_id = first.result().id
+        assert type(registered_id) is str and registered_id == session_id
+
+    expected = [chunk("replay")] if operation == "load" else []
+    assert owner_updates == [*expected, chunk("configuring")]
+    assert contender_updates == []
+    assert sibling_updates == [chunk("sibling")]
+
+
+@pytest.mark.parametrize("result", [None, [], {}, {"sessionId": ""}, {"sessionId": 1}, {"sessionId": []}])
+@isolated
+def test_malformed_new_result_registers_nothing(monkeypatch, result):
+    with agent_peer(monkeypatch, "hermes") as (peer, agent, _, _, _, _):
+        worker = setup_session(peer, agent, "new", None)
+        new_request = setup_request(peer, "session/new", cwd="/work", mcpServers=[])
+        peer.send(id=new_request, result=result)
+        with pytest.raises(StartRefused) as refused:
+            worker.result()
+        assert refused.value.step == "session/new"
+        assert fence(peer) == []
+        assert agent._sessions == {}
+
+
+@pytest.mark.parametrize("session_id", ["", None, 1, []])
+@isolated
+def test_invalid_load_id_sends_nothing(monkeypatch, session_id):
+    with agent_peer(monkeypatch, "hermes") as (peer, agent, _, _, _, _):
+        worker = setup_session(peer, agent, "load", session_id)
+        with pytest.raises(StartRefused) as refused:
+            worker.result()
+        assert refused.value.step == "session/load"
+        assert fence(peer) == []
+        assert agent._sessions == {}
+
+
+@pytest.mark.parametrize("operation, stage", [("load", "request"), ("load", "configuration"),
+                                             ("new", "configuration")])
+@isolated
+def test_failed_setup_releases_only_its_registration(monkeypatch, operation, stage):
+    failed_updates, recovered_updates, sibling_updates = [], [], []
+    session_id = "recoverable"
+    with agent_peer(monkeypatch, "hermes") as (peer, agent, marker, _, _, _):
+        sibling = handle(agent, "sibling", callback=sibling_updates.append, given=Given(denied_tools=("edit",)))
+        failed = setup_session(peer, agent, operation, session_id, on_update=failed_updates.append)
+        params = {"cwd": "/work", "mcpServers": []}
+        if operation == "load":
+            params["sessionId"] = session_id
+        request_id = setup_request(peer, f"session/{operation}", **params)
+        if stage == "configuration":
+            peer.send(id=request_id, result={"sessionId": session_id} if operation == "new" else None)
+            request_id = setup_request(peer, "session/set_mode", sessionId=session_id, modeId="dont_ask")
+        peer.send(id=request_id, error=RPC_ERROR)
+        with pytest.raises(Fault if stage == "request" else StartRefused) as refused:
+            failed.result()
+        assert refused.value.error == RPC_ERROR
+
+        peer.send(method="session/update", params={"sessionId": session_id, "update": chunk("failed")})
+        update(peer, sibling, chunk("before retry"))
+        assert checkpoint(peer, marker)
+        assert failed_updates == []
+        recovered = setup_session(peer, agent, "load", session_id, on_update=recovered_updates.append)
+        load_request = setup_request(peer, "session/load", sessionId=session_id, cwd="/work", mcpServers=[])
+        peer.send(method="session/update", params={"sessionId": session_id, "update": chunk("recovered")})
+        ask_about_edit(peer, session_id, "allow")
+        ask_about_edit(peer, sibling.id, "reject")
+        peer.send(id=load_request, result=None)
+        mode_request = setup_request(peer, "session/set_mode", sessionId=session_id, modeId="dont_ask")
+        peer.send(id=mode_request, result=None)
+        finish_settings(peer, session_id)
+        assert recovered.result().id == session_id
+
+    assert failed_updates == []
+    assert recovered_updates == [chunk("recovered")]
+    assert sibling_updates == [chunk("before retry")]
 
 
 @isolated

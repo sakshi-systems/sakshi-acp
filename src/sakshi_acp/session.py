@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import contextmanager
 from copy import deepcopy
-from typing import Any, Callable, Sequence, cast
+from typing import Any, Callable, Iterator, Sequence, cast
 
 from . import permissions
 from .agents import AgentProfile, profile
@@ -39,6 +40,7 @@ class Agent:
         self.quota: dict | None = None
         self._ending = ending
         self._sessions: dict[str, Session] = {}
+        self._sessions_lock = threading.Lock()
         self._end_lock = threading.Lock()
         self._ended = False
         self._process_record: ProcessRecord | None = None
@@ -98,9 +100,9 @@ class Agent:
                 "session/new", {"cwd": cwd, "mcpServers": list(given.mcp_servers), **params})
         except RpcError as exc:
             raise StartRefused("session/new", exc.as_dict()) from None
-        session = Session(self, result["sessionId"], given, on_update)
-        self._sessions[session.id] = session
-        session._configure(result, model, effort)
+        session_id = result.get("sessionId") if isinstance(result, dict) else None
+        with self._register_session("session/new", session_id, given, on_update) as session:
+            session._configure(result, model, effort)
         return session
 
     def load_session(self, session_id: str, cwd: str, *, model: str, effort: str, given: Given = Given(),
@@ -109,16 +111,34 @@ class Agent:
         does not know is a ``Fault``."""
         self.connection.check_request_thread()
         params = self.profile.session_params(given)
-        session = Session(self, session_id, given, on_update)
-        self._sessions[session_id] = session
-        try:
-            result = self.connection.request("session/load", {
-                "sessionId": session_id, "cwd": cwd, "mcpServers": list(given.mcp_servers), **params})
-        except RpcError as exc:
-            del self._sessions[session_id]
-            raise self.fault(exc, []) from None
-        session._configure(result or {}, model, effort)
+        with self._register_session("session/load", session_id, given, on_update) as session:
+            try:
+                result = self.connection.request("session/load", {
+                    "sessionId": session.id, "cwd": cwd, "mcpServers": list(given.mcp_servers), **params})
+            except RpcError as exc:
+                raise self.fault(exc, []) from None
+            session._configure(result or {}, model, effort)
         return session
+
+    @contextmanager
+    def _register_session(self, method: str, session_id: object, given: Given,
+                          on_update: UpdateHandler | None) -> Iterator[Session]:
+        # Match the plain string decoded from the wire, even when the caller supplies a subclass.
+        session_id = str.__str__(session_id) if isinstance(session_id, str) else None
+        if not session_id:
+            raise StartRefused(method, {"message": "sessionId must be a nonempty string"})
+        session = Session(self, session_id, given, on_update)
+        with self._sessions_lock:
+            if session_id in self._sessions:
+                raise StartRefused(method, {"message": f"sessionId {session_id!r} is already registered"})
+            self._sessions[session_id] = session
+        try:
+            yield session
+        except Exception:
+            with self._sessions_lock:
+                if self._sessions.get(session_id) is session:
+                    del self._sessions[session_id]
+            raise
 
     def close(self) -> None:
         """Close input and prove the recorded agent has exited."""
@@ -154,6 +174,8 @@ class Agent:
 
     def _on_request(self, method: str, params: dict) -> Any:
         if method == "session/request_permission":
+            if not isinstance(params, dict):
+                return permissions.refuse({})
             session_id = params.get("sessionId")
             if not isinstance(session_id, str) or not session_id:
                 return permissions.refuse(params)
@@ -161,7 +183,8 @@ class Agent:
                 if owner is not None:
                     given = cast(_Turn, owner).given
                 else:
-                    session = self._sessions.get(session_id)
+                    with self._sessions_lock:
+                        session = self._sessions.get(session_id)
                     given = session.given if session is not None else None
             if given is None:
                 return permissions.refuse(params)
@@ -172,7 +195,11 @@ class Agent:
         if method == "quota/status_update":
             self.quota = params
         elif method == "session/update":
+            if not isinstance(params, dict):
+                return
             session_id = params.get("sessionId")
+            if not isinstance(session_id, str) or not session_id:
+                return
             update = params.get("update") or {}
             with self.connection.active_prompt(session_id) as owner:
                 if owner is not None:
@@ -180,7 +207,8 @@ class Agent:
                     turn.record(update)
                     session = turn.session
                 else:
-                    session = self._sessions.get(session_id)
+                    with self._sessions_lock:
+                        session = self._sessions.get(session_id)
             if session is not None:
                 session._on_update(update)
 

@@ -2,6 +2,7 @@
 
 import json
 import sys
+import threading
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -210,6 +211,7 @@ def test_malformed_response_keeps_all_diagnostics(run_smoke, malformed, field):
 def test_smoke_reports_null_wire_result_with_tool_evidence(run_smoke):
     agent = Agent.__new__(Agent)
     agent._sessions = {}
+    agent._sessions_lock = threading.Lock()
     agent.quota = None
     with pipe_peer(agent._on_request, agent._on_notification) as peer:
         agent.connection = peer.connection
