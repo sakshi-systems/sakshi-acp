@@ -41,14 +41,6 @@ The adapters change fast, so the versions are pinned on purpose. A pin moves onl
 | `@agentclientprotocol/codex-acp` | 2.16.1 | 2026-12-18 |
 | Hermes Agent | commit `b3b4d4a` (1.0.7) | 2026-12-18 |
 
-## Documentation
-
-- [A session](docs/session.md): starting, turns, continuing, cancelling, ending.
-- [Given context](docs/given-context.md): system prompt, tools, environment and loaded sources, per agent.
-- [Faults](docs/faults.md): the three kinds and how each agent maps onto them.
-- [Another user](docs/another-user.md): the run-as prefix and its traps.
-- [Integration](docs/integration.md): a sandbox user for an agent or a team, why and how.
-
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
