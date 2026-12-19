@@ -2,7 +2,7 @@
 
 import pytest
 
-from sakshi_acp import StartRefused
+from sakshi_acp import Given, StartRefused
 
 EXPECTED = {
     "claude": ("bypassPermissions", "model", "effort"),
@@ -22,6 +22,14 @@ def test_model_and_effort_go_to_the_agents_own_option_names(fake, agent_name):
     assert ("session/set_config_option", {"sessionId": session.id, "configId": effort_option, "value": "high"}) in sent
     assert session.models == ["small", "large"]
     assert session.efforts == ["low", "high"]
+
+
+@pytest.mark.parametrize("denied_tools", [(), ("edit",), ("edit", "edit")])
+def test_hermes_uses_default_mode_with_a_deny_list(fake, denied_tools):
+    agent = fake("hermes", {})
+    session = agent.new_session("/work", model="small", effort="low", given=Given(denied_tools=denied_tools))
+    modes = [r["params"] for r in agent.requests() if r["method"] == "session/set_mode"]
+    assert modes == [{"sessionId": session.id, "modeId": "default"}]
 
 
 def test_a_model_the_agent_refuses_fails_the_start(fake):

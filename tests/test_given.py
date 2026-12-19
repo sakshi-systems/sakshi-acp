@@ -1,5 +1,7 @@
 """A given-context value an agent cannot set per session is refused at the start, before the agent is asked."""
 
+from unittest.mock import Mock
+
 import pytest
 
 from sakshi_acp import Given, Unsettable
@@ -12,8 +14,6 @@ REFUSED = [
     ("hermes", Given(system_prompt="Be brief."), "profile"),
     ("hermes", Given(tool_env={"A": "1"}), "gateway"),
     ("hermes", Given(skills=()), "profile"),
-    ("hermes", Given(denied_tools=("terminal",)), "ACP tool kind"),
-    ("hermes", Given(allowed_tools=("read", "write_file")), "ACP tool kind"),
     ("claude", Given(denied_tools=("execute",)), "Claude's own tool names"),
     ("claude", Given(allowed_tools=("Read", "edit")), "Claude's own tool names"),
 ]
@@ -26,6 +26,31 @@ def test_an_unsettable_value_is_refused_naming_where_it_is_set(fake, agent_name,
         agent.new_session("/work", model="small", effort="low", given=given)
     assert where in raised.value.where
     assert not any(r["method"] == "session/new" for r in agent.requests())
+
+
+@pytest.mark.parametrize("entry_point,args", [
+    ("new_session", ("/work",)),
+    ("load_session", ("<session-id>", "/work")),
+])
+@pytest.mark.parametrize("given,rejected", [
+    (Given(allowed_tools=()), ()),
+    (Given(allowed_tools=("edit",)), ("edit",)),
+    (Given(denied_tools=("terminal",)), "terminal"),
+    (Given(denied_tools=("edit", "read")), "read"),
+])
+def test_hermes_refuses_unsupported_tool_lists_before_rpc(
+        fake, monkeypatch, entry_point, args, given, rejected):
+    agent = fake("hermes", {})
+    request = Mock(wraps=agent.connection.request)
+    monkeypatch.setattr(agent.connection, "request", request)
+
+    with pytest.raises(Unsettable) as raised:
+        getattr(agent, entry_point)(*args, model="small", effort="low", given=given)
+
+    assert raised.value.agent == "hermes"
+    assert repr(rejected) in raised.value.value
+    assert "Hermes profile's toolsets" in raised.value.where
+    request.assert_not_called()
 
 
 def test_claude_carries_every_value_per_session(fake):

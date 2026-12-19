@@ -85,13 +85,6 @@ def test_hermes_permission_uses_the_session_policy(fake, tool_call, given, optio
     assert answered(fake, tool_call, given) == {"outcome": "selected", "optionId": option}
 
 
-def test_a_session_with_tool_lists_runs_in_the_mode_that_asks(fake):
-    agent = fake("hermes", {})
-    agent.new_session("/work", model="small", effort="low", given=Given(denied_tools=("edit",)))
-    modes = [r["params"]["modeId"] for r in agent.requests() if r["method"] == "session/set_mode"]
-    assert modes == ["default"]
-
-
 def test_without_a_refusal_option_the_request_is_cancelled(fake):
     assert answered(fake, EDIT, Given(denied_tools=("edit",)), OPTIONS[:2]) == {"outcome": "cancelled"}
 
