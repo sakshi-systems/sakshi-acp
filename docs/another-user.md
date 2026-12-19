@@ -24,11 +24,9 @@ sudo -n -u <user> -H --
 
 ## Verifying a dedicated account
 
-For an ordinary agent launch, `RunAs(prefix, path, start_dir)` is sufficient. For a user-wide request, supply the trailing `expected_uid` as a positive integer from an independent record of the dedicated account. The library refuses an absent or empty prefix, a missing or invalid UID, root and any match with the caller’s real, effective or available saved user ID. The caller’s credentials must remain stable.
+The prefix in `RunAs(prefix, path, start_dir)` chooses the account. The caller must trust it to run the requested command as the intended unprivileged user, without prompting or adding output. Deploy the helper without ambient capabilities on Linux. Use trusted system executables that gain no privileges across `exec`. These conditions are the caller’s responsibility. The library cannot tell whether the chosen account is dedicated. See [Integration](integration.md#why) for the limits of this boundary.
 
-The library invokes the trusted noninteractive prefix once. A helper on the [same kind of pipes](#getting-the-prefix-right) verifies its real and effective user IDs and waits. On Linux its saved and filesystem IDs must also agree, and its inheritable, permitted, effective and ambient capability sets must be empty. Use trusted system executables that acquire no privileges.
-
-The library checks the helper’s reported process and user IDs against the system record and the independently supplied UID. It accepts the started process or its sole direct child and rechecks identity and parentage before authorization. Missing, ambiguous, changed, malformed or late evidence causes refusal. The exchange has a bounded wait. Only complete confirmation lets that same helper act. Closing input without confirmation stops the exchange. The caller remains responsible for the [account and authority limits](integration.md#why).
+For a user-wide end the library invokes the prefix once. One shell checks that its real and effective user IDs agree and exclude root and the caller’s real, effective and available saved IDs. On Linux it also requires an empty effective capability set. The shell reports its user ID and waits. The library independently refuses root and the caller’s IDs before writing the confirmation line. Only on confirmation does that same shell run the [user-wide command](session.md#ending-a-dedicated-users-processes).
 
 ## The session's working directory
 

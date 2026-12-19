@@ -36,7 +36,7 @@ Everything not exported is internal and changes freely. A module offers other mo
 
 The library holds two concerns. One may use the other, never the reverse:
 - **The harness client:** the protocol connection, a session with its turns, cancellation and loading, and one profile per harness. It knows the harnesses and the protocol, and nothing of the operating system beyond starting a process.
-- **The end of a process:** reading processes on each platform, ending the agent the library started and proving it ended, and, on a caller's request, ending every process of a user dedicated to what it contains. It knows the operating system and nothing of the protocol.
+- **The end of a process:** reading processes on each platform, ending the agent the library started and proving it ended. The explicit user-wide operation requests the [user-wide signal and reports what remains visible](docs/session.md#ending-a-dedicated-users-processes). It knows the operating system and nothing of the protocol.
 
 The client starts and ends its agent through the second concern. The second never calls back into the client. The user-wide end is offered to callers directly and is never part of a session's end, because only the caller knows whether a user is dedicated.
 
