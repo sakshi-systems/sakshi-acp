@@ -8,7 +8,7 @@ sudo -n -u <user> -H --
 
 **Starting the agent.** Under the prefix, the launch shell receives the PATH and agent environment supplied for the target user. It changes into a directory that user can enter, reports its process id and waits for the library to confirm its identity. Only after confirmation does the shell replace itself with the agent, keeping the same process id and start time. This exchange finishes before ACP begins.
 
-**Ending the agent.** If the agent needs a kill, the library runs `kill` as that user through the same prefix and checks the result ([Ending](session.md#ending)). The prefix must allow that command. The caller’s explicit request to end a dedicated user’s processes also goes through this prefix.
+**Ending the agent.** If the agent needs a kill, the library runs `kill` as that user through the same prefix and checks the result ([Ending](session.md#ending)). The prefix must allow that command. A [user-wide request](session.md#ending-a-dedicated-users-processes) requires additional checks.
 
 ## Getting the prefix right
 
@@ -21,6 +21,14 @@ sudo -n -u <user> -H --
 **The PATH and the environment.** `sudo` resets the environment, and a non-login command does not read the other user's shell profile. The agents and their runtimes must be on the PATH the wrapper sets. Any other variable the agent process needs, such as an agent's per-process configuration, reaches it only because the wrapper sets it after the PATH. The library passes the values through and never logs them. They stand in the wrapper's arguments, which the machine's process list shows, so a secret does not belong there.
 
 **The working directory of the process.** The agent process inherits the caller's current directory. If the other user cannot enter it, the Claude adapter fails on `process.cwd` with `EACCES` before it does anything. The wrapper therefore changes into a directory the other user can enter before it starts the agent.
+
+## Verifying a dedicated account
+
+For an ordinary agent launch, `RunAs(prefix, path, start_dir)` is sufficient. For a user-wide request, supply the trailing `expected_uid` as a positive integer from an independent record of the dedicated account. The library refuses an absent or empty prefix, a missing or invalid UID, root and any match with the caller’s real, effective or available saved user ID. The caller’s credentials must remain stable.
+
+The library invokes the trusted noninteractive prefix once. A helper on the [same kind of pipes](#getting-the-prefix-right) verifies its real and effective user IDs and waits. On Linux its saved and filesystem IDs must also agree, and its inheritable, permitted, effective and ambient capability sets must be empty. Use trusted system executables that acquire no privileges.
+
+The library checks the helper’s reported process and user IDs against the system record and the independently supplied UID. It accepts the started process or its sole direct child and rechecks identity and parentage before authorization. Missing, ambiguous, changed, malformed or late evidence causes refusal. The exchange has a bounded wait. Only complete confirmation lets that same helper act. Closing input without confirmation stops the exchange. The caller remains responsible for the [account and authority limits](integration.md#why).
 
 ## The session's working directory
 

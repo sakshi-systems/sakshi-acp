@@ -16,7 +16,7 @@ One Python client for three coding agents over the [Agent Client Protocol](https
 - Sets a session's system prompt, tools, environment and loaded sources where each agent allows, and refuses to start a session whose value its agent cannot set per session.
 - Answers every permission request from the session's tool list, so turns run unattended.
 - Reports every failed turn as `quota`, `transient` or `other`, with the raw error and the tool calls already made.
-- Runs the agent as another OS user through a caller-given prefix, ends the agent process it started and proves it ended, and on request ends every process of a user dedicated to the agent or its team.
+- Runs the agent as another OS user through a caller-given prefix, ends the agent process it started and proves it ended, and on explicit request attempts to stop a dedicated account’s processes and [reports what remains visible](docs/session.md#ending-a-dedicated-users-processes).
 
 ## What it does not do
 
