@@ -24,7 +24,9 @@ This applies to launching the agent. A failure to open or configure a later sess
 
 ## A turn
 
-The caller sends a prompt. When the turn ends, it receives:
+Each connection accepts one outstanding prompt per session ID. A competing prompt for that ID is refused even through another handle. While a prompt is outstanding, the handle that started it receives the session’s updates and supplies the tool policy for permission requests. Its turn retains the streamed text and tool calls even if another handle is registered for that ID. If the caller stops waiting because of an interrupt after the library accepts a prompt, the turn remains outstanding until the connection accepts its reply or fails. An interrupt alone sends no cancellation.
+
+When the turn ends, the caller receives:
 
 - **the answer text** the agent streamed;
 - **the stop reason**: the turn ended, was cancelled, or was refused;
@@ -33,7 +35,9 @@ The caller sends a prompt. When the turn ends, it receives:
 
 While a turn runs, the caller can watch its progress as it streams: tool calls, partial text and usage updates.
 
-A turn the agent fails is reported as a fault ([Faults](faults.md)).
+Updates run in order on the connection’s reader thread. Return promptly so other updates and replies can arrive. A callback may [request cancellation](#cancelling). A synchronous request that would wait for the same reader raises `SakshiAcpError` before sending anything or changing session routing. Ordinary exceptions from an update callback leave the reader running. Catch `CancelNotSent` inside the callback if the caller needs to act on it.
+
+A turn that fails after admission raises a [fault](faults.md). A malformed response to a pending request fails that request and releases its waiter.
 
 ## Continuing and loading
 
@@ -41,9 +45,13 @@ The same process continues a session turn after turn. Another process, later, lo
 
 ## Cancelling
 
-A running turn can be cancelled at any moment. The agent stops the turn, the turn ends as cancelled, and the session stays usable for the next turn.
+`session.cancel()` takes no arguments. It targets only the prompt started through that handle and current when cancellation begins. It returns `None` without sending anything if the handle has no pending prompt or the connection has already accepted that prompt’s reply, even if the prompting thread has yet to wake up. A successor never receives that cancellation.
 
-The caller may give the cancel a grace, the time the agent has to acknowledge it; it is 10 seconds unless the caller gives another. A cancel the agent does not acknowledge within its grace ends the agent, in the order given under [Ending](#ending). The session is then loaded anew by its id before another turn.
+Once the prompt is fully written, the library tries to send the complete cancellation immediately. A successful send returns `None` without waiting for the agent. Only the prompting call tells how the turn ended. Its stop reason can be `cancelled` or another reason, or the call can raise a [fault](faults.md).
+
+For a live prompt, `cancel()` raises `CancelNotSent` if the prompt is still being prepared or sent, output is busy, the pipe lacks space or the cancellation is too large for one atomic write. The library leaves no cancellation queued. A fatal write failure also raises `CancelNotSent` and ends the connection, affecting all pending requests. Take care when retrying. A new call targets the prompt current at that time, which may be a different turn.
+
+Cancellation never closes the agent. If the agent ignores the request, the caller may [close the agent](#ending), ending all its sessions, then [load the session](#continuing-and-loading) by ID on another agent.
 
 How long to let a turn run before cancelling it is the caller's policy, as retries are. A caller usually wants such a bound, because an agent may never return: Codex, for one, keeps a turn open indefinitely across a network cut and announces only that it is reconnecting.
 
@@ -58,6 +66,8 @@ Ending the agent ends the one agent process the library started, and with it eve
 1. **Close the agent's input,** then wait. A healthy agent usually ends its own tools and exits.
 2. **Terminate the started process,** then wait. When a [run-as prefix](another-user.md#getting-the-prefix-right) leaves a waiting wrapper, that wrapper relays the termination signal to the agent.
 3. **Kill the agent process itself** if it still runs. A hung agent can survive its wrapper. The library sends the kill to the recorded agent alone, through the same prefix when one was used, and checks the result.
+
+A blocked write cannot delay input closure or prevent termination. Closing input, losing the connection or encountering a fatal write error releases callers waiting for replies. A reply already accepted by the reader stands. Other outstanding requests fail.
 
 The library records the process id and start time together. It checks that identity before signaling and during each wait. A missing process or a different start time proves the original process is gone. The wrapper’s exit alone proves nothing about a surviving child.
 

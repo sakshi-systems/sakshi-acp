@@ -32,7 +32,7 @@ Claude retries a lost connection on its own for about three minutes. Only then d
   - everything else is `other`, including `unauthorized`, `badRequest`, `modelNotFound` and `contextWindowExceeded`.
 - A missing session is `-32603` with the detail "no rollout found for thread id …", and is `other`.
 
-Codex does not fail a turn on a network cut. It keeps the turn open and announces "Reconnecting... waiting for network" about once a minute. Such a turn ends only when the caller cancels it ([Cancelling](session.md#cancelling)).
+Codex does not fail a turn on a network cut. It keeps the turn open and announces "Reconnecting... waiting for network" about once a minute. The caller can [request cancellation](session.md#cancelling). If the turn stays open, the caller can choose to [end the agent](session.md#ending).
 
 ### Hermes Agent
 
