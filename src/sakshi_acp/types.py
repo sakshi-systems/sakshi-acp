@@ -60,6 +60,16 @@ class Unsettable(SakshiAcpError):
         return f"{self.agent} cannot set {self.value} per session; it is set {self.where}"
 
 
+@dataclass
+class UnsupportedPlatform(SakshiAcpError):
+    """The platform has no process reader."""
+
+    platform: str
+
+    def __str__(self) -> str:
+        return f"Process reading on {self.platform!r} is unsupported. The supported platform is macOS."
+
+
 @dataclass(frozen=True)
 class Given:
     """What a session is given besides its prompts. ``None`` leaves the agent's own behaviour.
