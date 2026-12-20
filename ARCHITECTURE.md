@@ -36,14 +36,14 @@ Everything not exported is internal and changes freely. A module offers other mo
 
 The library holds two concerns. One may use the other, never the reverse:
 - **The harness client:** the protocol connection, a session with its turns, cancellation and loading, and one profile per harness. It knows the harnesses and the protocol, and nothing of the operating system beyond starting a process.
-- **The end of a process:** reading processes on each platform, ending the agent the library started and proving it ended. The explicit user-wide operation requests the [user-wide signal and reports what remains visible](docs/session.md#ending-a-dedicated-users-processes). It knows the operating system and nothing of the protocol.
+- **The end of a process:** ending the agent through the child the library started and [confirming that child’s exit](docs/session.md#ending). The explicit user-wide operation requests the [user-wide signal and reports what remains visible](docs/session.md#ending-a-dedicated-users-processes). It knows the operating system and nothing of the protocol.
 
 The client starts and ends its agent through the second concern. The second never calls back into the client. The user-wide end is offered to callers directly and is never part of a session's end, because only the caller knows whether a user is dedicated.
 
 ## Where it varies
 
 - **A harness** is one `AgentProfile`: its command, its option names, its least-asking mode, how it carries a session's given context, and how its errors map onto the fault kinds. Adding a fourth harness is one profile, with no branch on a harness's name anywhere else.
-- **A platform** is one reader behind `ProcessReaderProtocol`, chosen once when an agent starts. Adding a platform is one reader, with no branch on the platform anywhere else. A platform without a reader is refused.
+- **A platform** is selected at the platforms boundary. Agent startup checks support there before launch. Only the [dedicated-account operation](docs/session.md#ending-a-dedicated-users-processes) needs a process reader. Each supported platform supplies one behind `ProcessReaderProtocol`. Platform selection stays in one place.
 
 ## Dependency rules
 

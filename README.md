@@ -16,7 +16,7 @@ One Python client for three coding agents over the [Agent Client Protocol](https
 - Sets a session's system prompt, tools, environment and loaded sources where each agent allows, and refuses to start a session whose value its agent cannot set per session.
 - Answers permission requests unattended using the owning session’s tool policy and [refuses requests without an owner](docs/session.md#continuing-and-loading).
 - Reports every failed turn as `quota`, `transient` or `other`, with the raw error and the tool calls already made.
-- Runs the agent as another OS user through a caller-given prefix, ends the agent process it started and proves it ended. The caller can also request a user-wide kill signal for a dedicated account. The library [reports what remains visible](docs/session.md#ending-a-dedicated-users-processes).
+- Runs the agent as another OS user through a caller-given prefix and [waits for the child it started to exit](docs/session.md#ending) when closing the agent. The caller can also request a user-wide kill signal for a dedicated account. The library [reports what remains visible](docs/session.md#ending-a-dedicated-users-processes).
 
 ## What it does not do
 
@@ -29,7 +29,7 @@ One Python client for three coding agents over the [Agent Client Protocol](https
 
 ## Requirements
 
-macOS or Linux, whose process records the library reads; any other system is refused when an agent starts. Python 3.12 or later, standard library only. Node.js 22 or later for the two npm adapters. Hermes Agent with its `acp` extra and a running gateway, for Hermes sessions.
+macOS or Linux. The library refuses other systems before starting an agent. Python 3.12 or later, standard library only. Node.js 22 or later for the two npm adapters. Hermes Agent with its `acp` extra and a running gateway, for Hermes sessions.
 
 ## Tested against
 

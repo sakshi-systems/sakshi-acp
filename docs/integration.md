@@ -4,7 +4,7 @@ A program that drives agents through this library runs them under an operating-s
 
 ## Why
 
-An agent starts processes of its own: shell commands, test runs, servers, each tool in a process group of its own. Ending the agent ends the agent process and proves it ([Ending](session.md#ending)). Its descendants are beyond what the library follows, which is told under [What ending does not reach](session.md#what-ending-does-not-reach).
+An agent can start shell commands, test runs and servers. [Ending](session.md#ending) confirms the exit of the child the library started. A group kill can reach tools in that group, but [descendants can survive](session.md#what-ending-does-not-reach).
 
 Tools that detach or start late ordinarily retain their account. A user-wide request can reach them without following a process tree or relying on a previously sampled PID. The operating system decides which processes the helper may signal at delivery time. [Linux](https://man7.org/linux/man-pages/man2/kill.2.html) and [macOS](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/kill.2.html) can grant that authority through credentials other than a process’s real UID. Mixed credentials or elevated privileges can therefore put processes outside the [reported listing](session.md#ending-a-dedicated-users-processes) at risk.
 

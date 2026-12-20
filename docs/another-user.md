@@ -6,15 +6,15 @@ An agent can run as a different operating-system user than the program that driv
 sudo -n -u <user> -H --
 ```
 
-**Starting the agent.** Under the prefix, the launch shell receives the PATH and agent environment supplied for the target user. It changes into a directory that user can enter, writes its process ID on one line and waits for the library to reply with a line containing `go`. Only after confirmation does the shell replace itself with the agent, keeping the same process id and start time. This exchange finishes before ACP begins.
+**Starting the agent.** Under the prefix, the launch shell receives the PATH and agent environment supplied for the target user. It checks the pipes, changes into a directory that user can enter and replaces itself with the agent. ACP uses the agent’s standard input and output directly.
 
-**Ending the agent.** If the agent needs a kill, the library runs `kill` as that user through the same prefix and checks the result ([Ending](session.md#ending)). The prefix must allow that command. A [user-wide request](session.md#ending-a-dedicated-users-processes) requires additional checks.
+**Ending the agent.** If the library needs to escalate to KILL, it runs `/bin/kill` through the same prefix against the started child’s process group. The prefix must permit that command and wait for it. The library keeps the signal helper’s handle and [waits for it before reaping the group leader](session.md#ending), including on retry. [Ending](session.md#ending) explains what the child’s exit proves. A [user-wide request](session.md#ending-a-dedicated-users-processes) is a separate operation.
 
 ## Getting the prefix right
 
-**Process and pipe requirements.** The prefix must either replace itself with the launch shell or wait for that shell as its sole direct child and relay termination to it. It must preserve the private text pipes for standard input and output, leaving stdout free of banners. The library alone writes the confirmation line. The library refuses a launch that inserts an intermediate monitor or substitutes a pseudo-terminal for the pipes. Check the local policy even when using the example above.
+**Process group and waiting.** Use a trusted, synchronous prefix. It must run the command in the process group the library created. A launcher that stays present must relay TERM and wait for the command to exit before exiting itself. The agent must stay in the group. The library cannot detect every violation. A launcher that exits early can leave the agent running.
 
-**Verification.** The library allows a short, bounded time to match the reported id to the system’s process record. If the exchange stalls, the reply is malformed or the process cannot be identified unambiguously, the library withholds confirmation, closes the input and cleans up the launch. The shell exits without running the agent on EOF or a different text line. [Starting](session.md#starting) explains how to retry failed cleanup. The caller must trust the prefix to run the requested command and respect this exchange.
+**Pipes.** The prefix must preserve standard input and output as pipes, leaving stdout free of banners. The launch shell refuses a terminal or a non-pipe on either stream. Check the local policy even when using the example above.
 
 **No password prompt.** `-n` makes `sudo` fail instead of waiting for a password the library cannot type.
 

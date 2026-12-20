@@ -16,9 +16,9 @@ The agent assigns the session an id, and the library reports it when the session
 
 The library starts each agent by its usual command. A caller whose adapter is installed at a pinned path gives that command instead.
 
-The library records the process handle when it starts the agent, then records the agent’s identity before opening ACP. A [run-as prefix](another-user.md#getting-the-prefix-right) must let the library verify that identity before the agent command runs.
+The library starts its child in a new session and process group and keeps the process handle. The library alone must wait for and reap that child. Do not poll or wait on its process handle, reap it in a child-exit handler or arrange for automatic reaping. A [run-as prefix](another-user.md#getting-the-prefix-right) must keep the agent in that group.
 
-**Interrupts.** If a library call is interrupted, close the `Agent` you hold. [Closing](#ending) uses whatever the library has recorded. During startup an interrupt can fall between the operating system creating the process and the library storing its handle, including the instant between `Popen` returning and assignment. The library cannot clean up a process for which it has no handle.
+**Interrupts.** If a library call is interrupted, close the `Agent` you hold. [Closing](#ending) uses whatever the library has recorded. For both the agent and a signal helper, an interrupt can fall between the operating system creating the process and the library storing its handle, including the instant between `Popen` returning and assignment. The library cannot clean up a process for which it has no handle.
 
 If startup fails or is interrupted, the library calls `close()` with the state it has. After successful cleanup, a refusal of the opening request reaches the caller as `StartRefused` and other failures propagate unchanged. If cleanup fails, the caller receives `AgentNotEnded` with the original start failure as its cause. Call `close()` on that exception to retry cleanup when no agent handle was returned.
 
@@ -61,7 +61,7 @@ If the captured prompt ends before the first cancellation byte is written, the l
 
 `CancelNotSent` means the connection has already failed or closed when the library checks for a target or tries to queue the cancellation. That failure takes precedence even on an idle handle. A later connection failure reaches outstanding prompts through [the usual failure path](#ending). Only the prompting call tells how the turn ended. Its stop reason can be `cancelled` or another reason, or the call can raise a [fault](faults.md).
 
-Cancellation never closes the agent. If the agent ignores the request, the caller may [close the agent](#ending), ending all its sessions, then [load the session](#continuing-and-loading) by ID on another agent.
+Cancellation never closes the agent. If the agent ignores the request, the caller may [close the agent](#ending), closing the client connection shared by all its sessions, then [load the session](#continuing-and-loading) by ID on another agent.
 
 How long to let a turn run before cancelling it is the caller's policy, as retries are. A caller usually wants such a bound, because an agent may never return: Codex, for one, keeps a turn open indefinitely across a network cut and announces only that it is reconnecting.
 
@@ -71,28 +71,23 @@ An agent may start a turn that no prompt asked for. A Claude session does this w
 
 ## Ending
 
-Ending the agent ends the one agent process the library started, and with it every session that process holds, in this order:
+Closing the agent closes the client connection shared by all its sessions. The library waits for the child it started, which is the agent itself or a [trusted launcher](another-user.md#getting-the-prefix-right). Both grace periods must be finite and nonnegative. A zero grace allows immediate escalation.
 
-1. **Close the agent's input,** then wait. A healthy agent usually ends its own tools and exits.
-2. **Terminate the started process,** then wait. When a [run-as prefix](another-user.md#getting-the-prefix-right) leaves a waiting wrapper, that wrapper relays the termination signal to the agent.
-3. **Kill the agent process itself** if it still runs. A hung agent can survive its wrapper. The library sends the kill to the recorded agent alone, through the same prefix when one was used, and checks the result.
+1. **Close the agent’s input** and wait for the input grace.
+2. **Send TERM to the started child** if it is still running and wait for the termination grace. A waiting launcher relays TERM to its command.
+3. **Escalate to KILL** if the child still runs. For a direct launch the library kills its child. With a prefix it requests a kill of the child’s process group through the same prefix. The final bounded wait for the child follows the signal operation.
+
+The library holds the signal helper for that agent and waits for it within a separate bound. If the helper is still running, `close()` raises `AgentNotEnded` and retains the helper. The library never kills or cancels it. After an interruption or timeout, the library waits for the recorded helper to finish before it polls, waits for, reaps or signals the started child again. This keeps the group number reserved while the helper can still act.
+
+The library signals only while it still holds the unreaped child. Once the child exits and the library reaps it, escalation stops. A successful close confirms only that the child the library started has exited. If that child is a waiting launcher, the adapter’s exit remains unverified.
+
+A failed signal or a child still running at the final bound raises `AgentNotEnded`. The library cannot distinguish a lingering launcher from one waiting for a command that left the group. It does not force the launcher alone to exit. The agent’s `ended` remains false and the caller can retry `close()`. Concurrent calls wait for the current attempt to finish. After a successful close, further calls do nothing.
 
 A blocked write cannot delay input closure or prevent termination. Closing input, losing the connection or encountering a fatal write error releases callers waiting for replies. A reply already accepted by the reader stands. Other outstanding requests fail.
 
-The library records the process id and start time together. It checks that identity before signaling and during each wait. A missing process or a different start time proves the original process is gone. The wrapper’s exit alone proves nothing about a surviving child.
-
-Two limits apply. On Linux the start time has the resolution of a clock tick, so two uses of the same id within one tick can look identical. On either system an id can be reused between the last check and the signal, which can then reach the new process. The library uses the same checks on both systems.
-
-A failed signal, an unreadable record or a final wait without proof raises `AgentNotEnded`. The agent’s `ended` remains false and calling `close()` again retries against the original identity. Concurrent calls wait for the current attempt to finish. After a successful close, further calls do nothing.
-
 ### What ending does not reach
 
-The agent's own process is all that ending ends and proves. The processes the agent started can outlive it:
-
-- **Each tool runs in a process group of its own.** Both Codex and Claude start every shell command in a new group, so a signal to the agent's group misses them.
-- **A process can detach from the agent** while it runs or while it ends, as a hung agent detaches from its wrapper.
-
-On macOS no program can follow all of them from the outside. The system offers no way to follow a process's children as they are created, and no way for a program to adopt the orphans of its own children: an orphan passes to the system's first process, and its link to the agent is lost. A process tree read at the end therefore misses whatever started or detached around the reading. The library reads none and promises nothing about the agent's descendants, on Linux as on macOS, so that it behaves the same on both.
+A group kill can also reach other processes in the group. A tool in another group can survive, as can a process left behind when the agent exits on input closure or TERM. The library does not follow descendants or prove that the group is empty. This limit applies on both macOS and Linux.
 
 A [dedicated account](integration.md#why) can contain an agent’s tools even after they detach. Only the caller knows whether that account is dedicated. Closing an agent never requests a user-wide end.
 
