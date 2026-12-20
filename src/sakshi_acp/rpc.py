@@ -25,6 +25,7 @@ class RpcError(Exception):
     code: int | None
     message: str
     data: Any = None
+    _wire_error: dict | None = field(default=None, init=False, repr=False, compare=False)
 
     def __str__(self) -> str:
         return f"{self.code}: {self.message}"
@@ -34,9 +35,13 @@ class RpcError(Exception):
         if (not isinstance(error, dict) or type(error.get("code")) is not int
                 or not isinstance(error.get("message"), str)):
             raise ValueError("malformed JSON-RPC error")
-        return cls(error["code"], error["message"], error.get("data"))
+        decoded = cls(error["code"], error["message"], error.get("data"))
+        decoded._wire_error = error
+        return decoded
 
     def as_dict(self) -> dict:
+        if self._wire_error is not None:
+            return self._wire_error
         return {"code": self.code, "message": self.message, "data": self.data}
 
 
