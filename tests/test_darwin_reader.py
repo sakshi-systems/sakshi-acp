@@ -8,7 +8,7 @@ from dataclasses import replace
 
 import pytest
 
-from sakshi_acp.platforms import ProcessRecord, process_reader
+from sakshi_acp import ProcessRecord, process_reader
 from sakshi_acp.types import UnsupportedPlatform
 
 if sys.platform != "darwin":

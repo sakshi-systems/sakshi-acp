@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from sakshi_acp.platforms import process_reader
+from sakshi_acp import process_reader
 from sakshi_acp.platforms.linux import LinuxReader
 
 _FIXTURES = Path(__file__).parent / "fixtures"
