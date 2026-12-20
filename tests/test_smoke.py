@@ -17,8 +17,9 @@ from pipe_peer import isolated, pipe_peer, request_frame
 def run_smoke(monkeypatch, capsys):
     def run(*, returncode=0, close_fails=False, stop_reason="end_turn", fault=None,
             setup_error=None, malformed=None,
-            prompt_action=None):
+            prompt_action=None, extra_args=(), expected_agent_env=None):
         events = []
+        started_environments = []
         now = 0
 
         def prompt(text):
@@ -53,14 +54,19 @@ def run_smoke(monkeypatch, capsys):
                 if close_fails:
                     raise AgentNotEnded("close lost its evidence", self.close)
 
+        def start(agent, *, run_as, agent_env):
+            started_environments.append(agent_env)
+            return AgentDouble()
+
         monkeypatch.setattr(sys, "argv", ["smoke.py", "--agent", "claude", "--cwd", "/work",
-                                          "--model", "small", "--effort", "low"])
-        monkeypatch.setattr(smoke.sakshi_acp, "start", lambda *args, **kwargs: AgentDouble())
+                                          "--model", "small", "--effort", "low", *extra_args])
+        monkeypatch.setattr(smoke.sakshi_acp, "start", start)
         monkeypatch.setattr(smoke, "time", SimpleNamespace(monotonic=lambda: now))
 
         status = smoke.main()
         report = json.loads(capsys.readouterr().out)
 
+        assert started_environments == [expected_agent_env]
         assert events == ["close"]
         assert report["process_returncode"] == returncode
         assert report["seconds_to_end"] == 2
@@ -69,6 +75,15 @@ def run_smoke(monkeypatch, capsys):
         return status, report
 
     return run
+
+
+@pytest.mark.parametrize(("extra_args", "agent_env"), [
+    ((), None),
+    (("--env", "FIRST=value", "--env", "SECOND=value=with=equals"),
+     {"FIRST": "value", "SECOND": "value=with=equals"}),
+])
+def test_smoke_forwards_the_parsed_environment(run_smoke, extra_args, agent_env):
+    run_smoke(extra_args=extra_args, expected_agent_env=agent_env)
 
 
 @pytest.mark.parametrize(("returncode", "expected_status"), [(None, 1), (0, 0), (7, 0), (-9, 0)])

@@ -22,8 +22,13 @@ def start(agent: str, *, run_as: RunAs | None = None, agent_env: dict[str, str] 
           command: Sequence[str] | None = None, ending: Ending | None = None) -> Agent:
     """Start an agent process by the agent's name and open the protocol with it.
 
-    ``command`` replaces the agent's usual start command. ``agent_env`` is the agent-process environment,
-    the per-process configuration of the agent; it crosses a run-as prefix through the launch wrapper.
+    ``command`` replaces the agent's usual start command. On a direct launch, omitting ``agent_env``
+    or passing ``None`` inherits the caller's environment. A supplied mapping, including an empty
+    one, replaces it entirely. The caller supplies any variables needed for executable lookup and
+    login, such as ``PATH`` and ``HOME``.
+
+    A run-as prefix controls inheritance, and the launch wrapper applies the supplied values
+    after setting ``PATH``.
     """
     return Agent(profile(agent), run_as=run_as, agent_env=agent_env, command=command, ending=Ending() if ending is None else ending)
 

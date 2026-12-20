@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import os
 import shlex
 import subprocess
 from dataclasses import dataclass
@@ -25,8 +24,11 @@ class RunAs:
 
 
 def launch_argv(command: Sequence[str], run_as: RunAs | None, agent_env: Mapping[str, str] | None = None) -> list[str]:
-    """The command that starts the agent. Under a run-as prefix, the agent-process environment is
-    carried by the wrapper's ``env`` after ``PATH``, since the prefix resets the environment."""
+    """Build the command that starts the agent.
+
+    A run-as prefix controls which inherited values reach the wrapper. The wrapper's
+    ``env`` sets ``PATH`` and then applies the supplied environment assignments.
+    """
     if run_as is None:
         return list(command)
     wrapped = (
@@ -39,7 +41,7 @@ def launch_argv(command: Sequence[str], run_as: RunAs | None, agent_env: Mapping
 
 
 def spawn(command: Sequence[str], run_as: RunAs | None, agent_env: Mapping[str, str] | None) -> subprocess.Popen:
-    env = None if run_as is not None or not agent_env else {**os.environ, **_checked(agent_env)}
+    env = None if run_as is not None or agent_env is None else _checked(agent_env)
     return subprocess.Popen(
         launch_argv(command, run_as, agent_env),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -47,7 +49,7 @@ def spawn(command: Sequence[str], run_as: RunAs | None, agent_env: Mapping[str, 
 
 
 def _checked(agent_env: Mapping[str, str] | None) -> dict[str, str]:
-    env = dict(agent_env or {})
+    env = {} if agent_env is None else dict(agent_env)
     for key in env:
         if not key or "=" in key or key.startswith("-") or any(ch.isspace() for ch in key):
             raise ValueError(f"not an environment variable name: {key!r}")

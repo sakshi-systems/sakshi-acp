@@ -29,8 +29,10 @@ def main() -> int:
     parser.add_argument("--prefix", help="a run-as prefix, such as 'sudo -n -u USER -H --'")
     parser.add_argument("--path", help="the PATH under the prefix")
     parser.add_argument("--start-dir", help="a directory the prefix's user can enter")
-    parser.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
-                        help="an agent-process environment variable; repeatable")
+    parser.add_argument("--env", action="append", metavar="KEY=VALUE",
+                        help="repeatable agent-process environment assignment. A direct launch "
+                             "inherits the caller's environment when omitted and otherwise uses "
+                             "the supplied assignments as its complete environment")
     args = parser.parse_args()
     run_as = None
     if args.prefix:
@@ -40,7 +42,7 @@ def main() -> int:
 
     report: dict = {"agent": args.agent}
     began = time.monotonic()
-    agent_env = dict(item.split("=", 1) for item in args.env)
+    agent_env = None if args.env is None else dict(item.split("=", 1) for item in args.env)
     agent = sakshi_acp.start(args.agent, run_as=run_as, agent_env=agent_env)
     stage = "setup_error"
     try:

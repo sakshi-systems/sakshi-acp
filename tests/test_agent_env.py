@@ -45,11 +45,18 @@ def test_the_environment_crosses_a_prefix_that_resets_it(tmp_path, monkeypatch):
                    "FROM_CALLER": None}
 
 
-def test_without_a_prefix_the_environment_is_laid_over_the_callers(tmp_path, monkeypatch):
+def test_a_direct_launch_inherits_when_environment_is_none(tmp_path, monkeypatch):
     monkeypatch.setenv("FROM_CALLER", "kept")
-    monkeypatch.delenv("CODEX_CONFIG", raising=False)
-    env = started(tmp_path, None, {"HERMES_IGNORE_RULES": "1"})
-    assert env == {"CODEX_CONFIG": None, "HERMES_IGNORE_RULES": "1", "FROM_CALLER": "kept"}
+    env = started(tmp_path, None, None)
+    assert env["FROM_CALLER"] == "kept"
+
+
+@pytest.mark.parametrize("agent_env", [{}, {"HERMES_IGNORE_RULES": "1"}])
+def test_a_direct_launch_uses_the_supplied_environment(tmp_path, monkeypatch, agent_env):
+    monkeypatch.setenv("FROM_CALLER", "kept")
+    env = started(tmp_path, None, agent_env)
+    assert env == {"CODEX_CONFIG": None, "HERMES_IGNORE_RULES": agent_env.get("HERMES_IGNORE_RULES"),
+                   "FROM_CALLER": None}
 
 
 def test_the_wrapper_places_the_variables_after_path():
