@@ -61,6 +61,8 @@ class Claude(AgentProfile):
             return "quota"
         if error.code == -32603 and isinstance(error.data, dict):
             kind = error.data.get("errorKind")
+            if not isinstance(kind, str):
+                return "other"
             if kind in QUOTA_KINDS:
                 return "quota"
             if kind in TRANSIENT_KINDS:

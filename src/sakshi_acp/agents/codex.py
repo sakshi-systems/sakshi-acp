@@ -42,7 +42,7 @@ class Codex(AgentProfile):
             info = error.data.get("codexErrorInfo")
             if isinstance(info, dict) and len(info) == 1:
                 info = next(iter(info))
-            if info in TRANSIENT_INFO:
+            if isinstance(info, str) and info in TRANSIENT_INFO:
                 return "transient"
         return "other"
 
