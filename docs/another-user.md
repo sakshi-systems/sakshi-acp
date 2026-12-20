@@ -8,7 +8,7 @@ sudo -n -u <user> -H --
 
 **Starting the agent.** Under the prefix, the launch shell receives the PATH and agent environment supplied for the target user. It checks the pipes, changes into a directory that user can enter and replaces itself with the agent. ACP uses the agent’s standard input and output directly.
 
-**Ending the agent.** If the library needs to escalate to KILL, it runs `/bin/kill` through the same prefix against the started child’s process group. The prefix must permit that command and wait for it. The library keeps the signal helper’s handle and [waits for it before reaping the group leader](session.md#ending), including on retry. [Ending](session.md#ending) explains what the child’s exit proves. A [user-wide request](session.md#ending-a-dedicated-users-processes) is a separate operation.
+**Ending the agent.** If the library needs to escalate to KILL, it runs `/bin/kill` through the same prefix against the started child’s process group. The prefix must permit that command and wait for it. The library waits for a recorded signal helper before reaping the group leader, including on retry. [Ending](session.md#ending) explains what happens if the helper’s handle is lost and what the child’s exit proves. A [user-wide request](session.md#ending-a-dedicated-users-processes) is a separate operation.
 
 ## Getting the prefix right
 
