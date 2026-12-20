@@ -7,7 +7,15 @@ A session is shaped by more than its prompts:
 - the environment of the agent and of its tools;
 - the settings, memory files, skills, hooks and MCP servers the harness loads.
 
-The three harnesses let a client set these in very different places. Some are set **per session**, when the session starts. Some only **per agent process**, through the environment or configuration the process is started with, so sessions that differ need separate processes. The caller gives that environment when it starts the agent, and it reaches the agent process also under a [run-as prefix](another-user.md). The library passes the values through and never logs them. Some only in **the harness's own profile**, its configuration on disk, so sessions that differ need separate profiles. The library sets each value at the level its harness allows. A session asked for a value its harness cannot set per session is **refused at its start**. The refusal names the value and where that harness allows it: per agent process, or in its profile. A session is never started with the value dropped, because a deny list that is silently not enforced gives a role the tool it was denied.
+The three harnesses let a client set these in very different places. Some are set **per session**, when the session starts. Some only **per agent process**, through the environment or configuration the process is started with, so sessions that differ need separate processes. Some only in **the harness's own profile**, its configuration on disk, so sessions that differ need separate profiles. The library sets each value at the level its harness allows. A session asked for a value its harness cannot set per session is **refused at its start**. The refusal names the value and where that harness allows it: per agent process, or in its profile. A session is never started with the value dropped, because a deny list that is silently not enforced gives a role the tool it was denied.
+
+## The agent process environment
+
+On a direct launch, omitting `agent_env` from `start` or passing `None` lets the agent inherit the caller’s environment. A supplied mapping is the entire environment passed to the new process. Passing `agent_env={}` starts the process with an empty environment. Include `PATH`, `HOME` and any other values needed for executable lookup and login. The library never logs these values.
+
+With a [run-as prefix](another-user.md#getting-the-prefix-right), the prefix controls inheritance and the wrapper adds the supplied values. Starting `hermes acp` leaves the environment of an already running [Hermes gateway](#hermes-agent) unchanged.
+
+For a direct launch with [the smoke command](../scripts/smoke.py), omit `--env` to inherit the environment. If you supply `--env KEY=VALUE`, repeat it for every variable the process needs. Command-line arguments can be visible to other users. Keep secrets out of them.
 
 ## Claude Code
 

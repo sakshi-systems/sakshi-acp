@@ -18,7 +18,9 @@ sudo -n -u <user> -H --
 
 **No password prompt.** `-n` makes `sudo` fail instead of waiting for a password the library cannot type.
 
-**The PATH and the environment.** `sudo` resets the environment, and a non-login command does not read the other user's shell profile. The agents and their runtimes must be on the PATH the wrapper sets. Any other variable the agent process needs, such as an agent's per-process configuration, reaches it only because the wrapper sets it after the PATH. The library passes the values through and never logs them. They stand in the wrapper's arguments, which the machine's process list shows, so a secret does not belong there.
+**The PATH and the environment.** The prefix starts with the caller’s environment and controls what reaches the target user. For example, `sudo` can reset the environment. The wrapper sets `PATH` for the agent and its runtimes, then applies the supplied `agent_env` values. An empty mapping adds no assignments and leaves the prefix’s environment and the wrapper’s `PATH` in place. [Direct launches](given-context.md#the-agent-process-environment) use different inheritance rules.
+
+**Secrets.** The wrapper’s arguments include the supplied values and can appear in the process list. Keep secrets out of those arguments. For example, supply a `command` that reads a secret from a protected file owned by the target user after the prefix takes effect, then replaces itself with the agent.
 
 **The working directory of the process.** The agent process inherits the caller's current directory. If the other user cannot enter it, the Claude adapter fails on `process.cwd` with `EACCES` before it does anything. The wrapper therefore changes into a directory the other user can enter before it starts the agent.
 
