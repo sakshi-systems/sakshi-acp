@@ -263,8 +263,9 @@ class _Turn:
         kind = update.get("sessionUpdate")
         if kind == "agent_message_chunk":
             content = update.get("content") or {}
-            if content.get("type") == "text":
-                self.text.append(content.get("text", ""))
+            text = content.get("text")
+            if content.get("type") == "text" and isinstance(text, str):
+                self.text.append(text)
         elif kind in ("tool_call", "tool_call_update"):
             self._record_call(update)
         elif kind == "usage_update" and update.get("cost") is not None:

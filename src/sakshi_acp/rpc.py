@@ -317,12 +317,19 @@ class Connection:
             return
         params = message.get("params") or {}
         if "id" not in message:
-            self._on_notification(method, params)
+            try:
+                self._on_notification(method, params)
+            except Exception:
+                pass
             return
         try:
-            answer = {"result": self._on_request(method, params)}
+            result = self._on_request(method, params)
         except RpcError as exc:
             answer = {"error": {"code": exc.code, "message": exc.message}}
+        except Exception:
+            answer = {"error": {"code": -32603, "message": "Internal error"}}
+        else:
+            answer = {"result": result}
         try:
             self._admit({"jsonrpc": "2.0", "id": message["id"], **answer})
         except ConnectionClosed:

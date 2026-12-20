@@ -512,6 +512,35 @@ def test_callback_exception_leaves_reader_delivering_updates_and_replies(monkeyp
     assert original_result[1].text == "raisesstill delivered"
 
 
+@isolated
+def test_inbound_handler_failures_keep_both_prompts_running(monkeypatch):
+    with agent_peer(monkeypatch) as (peer, agent, _, _, _, reader_errors):
+        session = handle(agent)
+        prompt, request_id = sent_prompt(peer, session, "original")
+        sibling, sibling_id = sent_prompt(peer, handle(agent, "sibling"), "independent")
+
+        permission_id = "malformed-permission"
+        peer.send(id=permission_id, method="session/request_permission",
+                  params={"sessionId": "unregistered", "options": [1]})
+        assert peer.frame() == {"jsonrpc": "2.0", "id": permission_id,
+                                "error": {"code": -32603, "message": "Internal error"}}
+
+        update(peer, session, [1])
+        update(peer, session, TOOL)
+        update(peer, session, chunk(None))
+        update(peer, session, chunk("valid answer"))
+        reply(peer, request_id)
+        reply(peer, sibling_id)
+
+        result = prompt.result()
+        assert result.stop_reason == sibling.result().stop_reason == "end_turn"
+        assert result.text == "valid answer"
+        assert call_fields(result) == [TOOL_FIELDS]
+        assert fence(peer) == []
+
+    assert reader_errors == []
+
+
 def cancel_frame(session):
     return {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session.id}}
 
