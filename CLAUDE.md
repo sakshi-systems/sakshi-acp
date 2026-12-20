@@ -44,3 +44,5 @@ Nothing private enters this repository: no names of people or machines, no local
 ## Design
 
 What may enter the library and where its lines run: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+If a review asks for a guard solely to guarantee that the program completes its own steps despite an interrupt between statements, a failed clock read or a failed print, narrow that promise instead of adding the guard. A script carries none of the library’s promises.

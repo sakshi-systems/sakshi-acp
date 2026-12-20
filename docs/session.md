@@ -91,7 +91,7 @@ If dispatch begins and no handle is recorded, the library treats the helper as p
 
 After an interrupted or unsuccessful close, keep the `Agent` or the `AgentNotEnded` exception alive. For recoverable failures, retry `close()` until cleanup finishes. If the helper’s handle is lost, cleanup cannot finish. In that case, keep that reference for the rest of the calling process’s life. With the library’s [exclusive right to reap the child](#starting), this keeps the group number reserved. Discarding both references can release the number while a helper can still act.
 
-The [smoke command](../scripts/smoke.py) keeps the `AgentNotEnded` exception from startup or close and retries its `close()`. If closing the agent is interrupted, the command keeps the `Agent` and retries closing it. Before retrying, it writes and flushes one failed JSON report with the first failure and available evidence. The child’s return code is `null` when unavailable. The command pauses between attempts and retries until cleanup succeeds, indefinitely if the helper’s handle is lost. It emits no second report and still exits with failure if cleanup succeeds.
+When startup or close raises `AgentNotEnded`, the [smoke command](../scripts/smoke.py) flushes one JSON report with the failure and any startup cause, then retries the latest exception’s `close()` once a second until it succeeds, keeping the failed verdict. Interrupting the smoke leaves cleanup to whoever ran it.
 
 The library signals only while it still holds the unreaped child. Once the child exits and the library reaps it, escalation stops. A successful close confirms only that the child the library started has exited. If that child is a waiting launcher, the adapter’s exit remains unverified.
 
