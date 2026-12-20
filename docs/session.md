@@ -18,6 +18,12 @@ The library starts each agent by its usual command. A caller whose adapter is in
 
 The library starts its child in a new session and process group and keeps the process handle. The library alone must wait for and reap that child. Do not poll or wait on its process handle, reap it in a child-exit handler or arrange for automatic reaping. A [run-as prefix](another-user.md#getting-the-prefix-right) must keep the agent in that group.
 
+**Startup timeout.** To bound the wait for the agent to initialize, pass `timeout` in seconds to `start`. Omitting it or passing `None` leaves the wait unbounded. A supplied duration must be positive and finite or `start` raises `ValueError` before launch.
+
+One monotonic budget starts before launch. A blocked launch can overrun it. The library checks for expiry when it acquires the child. Connection setup and queueing the opening request also consume the budget. Only the remaining time is available to wait for the `initialize` reply. If the wait reports an answer, the library takes it even on a late wakeup. Once the wait reports timeout, a later reply cannot revive the start.
+
+On expiry, [cleanup](#ending) runs with its own waits. After confirming the started child’s exit, `start` raises `StartRefused` with step `initialize` and a timeout message. If cleanup fails, the caller receives `AgentNotEnded` and can retry cleanup as described below.
+
 **Interrupts.** If a library call is interrupted, close the `Agent` you hold. [Closing](#ending) uses whatever the library has recorded. For both the agent and a signal helper, an interrupt can fall between the operating system creating the process and the library storing its handle, including the instant between `Popen` returning and assignment. The library cannot clean up a process for which it has no handle.
 
 If startup fails or is interrupted, the library calls `close()` with the state it has. After successful cleanup, a refusal of the opening request reaches the caller as `StartRefused` and other failures propagate unchanged. If cleanup fails, the caller receives `AgentNotEnded` with the original start failure as its cause. Call `close()` on that exception to retry cleanup when no agent handle was returned.
