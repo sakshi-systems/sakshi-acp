@@ -37,7 +37,7 @@ When the turn ends, the caller receives:
 
 While a turn runs, the caller can watch its progress as it streams: tool calls, partial text and usage updates.
 
-Updates run in order on the connection’s reader thread. Return promptly so other updates and replies can arrive. A callback may [request cancellation](#cancelling). A synchronous request that would wait for the same reader raises `SakshiAcpError` before sending anything or changing session routing. Ordinary exceptions from an update callback leave the reader running. Catch `CancelNotSent` inside the callback if the caller needs to act on it.
+Updates run in order on the connection’s reader thread. Return promptly so other updates and replies can arrive. A callback may [request cancellation](#cancelling). A synchronous request that would wait for the same reader raises `SakshiAcpError` before sending anything or changing session routing. If handling an update or invoking its callback raises an ordinary exception, the reader skips the rest of that update and continues with the next message. Only strings contribute to the answer text. If a valid turn reply follows a non-string text chunk, the result retains earlier tool calls and the stop reason from that reply. Catch `CancelNotSent` inside the callback if the caller needs to act on it.
 
 A turn that fails after admission raises a [fault](faults.md). A malformed response to a pending request fails that request and releases its waiter.
 
@@ -49,7 +49,9 @@ Each agent registers one handle per exact session ID. IDs are nonempty strings. 
 
 From registration onward, the handle receives updates and supplies the [permission policy](given-context.md#enforcing-a-deny-list), including during configuration. The caller receives the handle after configuration succeeds. An ordinary load or configuration failure removes only the registration made by that attempt. For an interrupted call, follow [Starting](#starting).
 
-For a missing, invalid or unknown ID the library drops updates and grants no permission. It prefers a one-time rejection, then a standing rejection, then a cancelled answer if neither is offered. A cancelled answer gives no assurance that the remote tool stopped.
+For a missing, invalid or unknown ID the library drops updates and grants no permission. When it can read the options, it prefers a one-time rejection, then a standing rejection, then a cancelled answer if neither is offered. A cancelled answer gives no assurance that the remote tool stopped.
+
+If the permission handler raises an ordinary exception, for example because the options are unreadable, the library replies with a JSON-RPC error and keeps reading messages for all sessions. The error grants no permission. The harness determines what happens to the tool and the turn.
 
 ## Cancelling
 
@@ -77,7 +79,7 @@ Closing the agent closes the client connection shared by all its sessions. The l
 2. **Send TERM to the started child** if it is still running and wait for the termination grace. A waiting launcher relays TERM to its command.
 3. **Escalate to KILL** if the child still runs. For a direct launch the library kills its child. With a prefix it requests a kill of the child’s process group through the same prefix. The final bounded wait for the child follows the signal operation.
 
-The library holds the signal helper for that agent and waits for it within a separate bound. If the helper is still running, `close()` raises `AgentNotEnded` and retains the helper. The library never kills or cancels it. After an interruption or timeout, the library waits for the recorded helper to finish before it polls, waits for, reaps or signals the started child again. This keeps the group number reserved while the helper can still act.
+The library holds the signal helper for that agent and waits for it within a separate bound. If the helper is still running, `close()` raises `AgentNotEnded` and retains the helper. The library never kills or cancels it. After an interruption or timeout, the library waits for the recorded helper to finish before it polls, waits for, reaps or signals the started child again. This keeps the group number reserved while the helper can still act. After an interrupted or unsuccessful close, keep the `Agent` or the `AgentNotEnded` exception and retry `close()` until cleanup finishes. Discarding both can release the group number while the helper is still running.
 
 The library signals only while it still holds the unreaped child. Once the child exits and the library reaps it, escalation stops. A successful close confirms only that the child the library started has exited. If that child is a waiting launcher, the adapter’s exit remains unverified.
 
