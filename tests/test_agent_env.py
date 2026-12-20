@@ -15,6 +15,18 @@ from sakshi_acp.processes import RunAs, launch_argv
 from conftest import HERE
 
 
+@pytest.fixture(autouse=True)
+def guard_group_dispatch(monkeypatch):
+    popen = subprocess.Popen
+
+    def guarded(argv, *args, **kwargs):
+        if "/bin/kill" in argv:
+            pytest.fail("unexpected group signal dispatch")
+        return popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", guarded)
+
+
 def started(tmp_path, run_as, agent_env):
     scenario = tmp_path / "scenario.json"
     scenario.write_text(json.dumps({"initialize": {"result": {"protocolVersion": 1}},
@@ -57,8 +69,8 @@ def test_a_malformed_name_is_refused(name):
         launch_argv(["codex-acp"], run_as, {name: "1"})
 
 
-@pytest.mark.parametrize("reply", ["go\nqueued ACP\n", "go", " go\n", "go \n", "go\r\n", "g\\o\n", "\n", ""])
-def test_shell_acknowledgment_preserves_queued_input_and_quoting(tmp_path, reply):
+@pytest.mark.parametrize("reply", ["go\nqueued ACP\n", "first ACP frame\n", ""])
+def test_shell_passes_input_through_and_preserves_quoting(tmp_path, reply):
     cwd = tmp_path / "working dir's path"
     cwd.mkdir()
     marker = cwd / "command marker"
@@ -76,16 +88,9 @@ def test_shell_acknowledgment_preserves_queued_input_and_quoting(tmp_path, reply
             if shell.poll() is None:
                 shell.kill()
                 shell.wait(timeout=3)
-    report, queued = output.split("\n", 1)
-    assert report == str(shell.pid)
-    if reply.startswith("go\n"):
-        assert shell.returncode == 0
-        assert marker.read_text() == literal
-        assert queued == "queued ACP\n"
-    else:
-        assert shell.returncode != 0
-        assert not marker.exists()
-        assert queued == ""
+    assert shell.returncode == 0
+    assert marker.read_text() == literal
+    assert output == reply
 
 
 @pytest.mark.parametrize("stream", ["stdin", "stdout"])
@@ -99,9 +104,7 @@ def test_shell_refuses_a_tty_on_each_stream(tmp_path, stream):
         streams[stream] = slave
         with subprocess.Popen(argv, **streams) as shell:
             try:
-                if stream == "stdin":
-                    os.write(master, b"go\n")
-                output, _ = shell.communicate(b"go\n" if stream == "stdout" else None, timeout=3)
+                output, _ = shell.communicate(timeout=3)
             finally:
                 if shell.poll() is None:
                     shell.kill()
@@ -113,3 +116,16 @@ def test_shell_refuses_a_tty_on_each_stream(tmp_path, stream):
     finally:
         os.close(slave)
         os.close(master)
+
+
+@pytest.mark.parametrize("stream", ["stdin", "stdout"])
+def test_shell_refuses_a_regular_file_on_each_stream(tmp_path, stream):
+    marker = tmp_path / "command marker"
+    run_as = RunAs(("env", "-i"), os.defpath, str(tmp_path))
+    argv = launch_argv(["/usr/bin/touch", str(marker)], run_as)
+    with (tmp_path / "stream").open("w+b") as file:
+        streams = dict.fromkeys(("stdin", "stdout"), subprocess.PIPE)
+        streams[stream] = file
+        result = subprocess.run(argv, **streams, timeout=3)
+    assert result.returncode != 0
+    assert not marker.exists()

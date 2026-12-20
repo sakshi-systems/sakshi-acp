@@ -23,14 +23,6 @@ class ProcessRecord:
 
 
 class ProcessReaderProtocol(Protocol):
-    def read(self, pid: int) -> ProcessRecord | None:
-        """Read one process, or return None if it has vanished."""
-        ...
-
-    def children(self, pid: int) -> list[ProcessRecord]:
-        """Read the direct children of a process."""
-        ...
-
     def of_user(self, uid: int) -> list[ProcessRecord]:
         """Read the processes of a real user ID."""
         ...
@@ -50,6 +42,11 @@ def _reader_type() -> "type[DarwinReader] | type[LinuxReader]":
 
         return LinuxReader
     raise UnsupportedPlatform(sys.platform)
+
+
+def check_platform() -> None:
+    """Refuse startup on an unsupported platform."""
+    _reader_type()
 
 
 def process_reader() -> ProcessReaderProtocol:

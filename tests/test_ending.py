@@ -1,268 +1,227 @@
-"""Proof-based cleanup with controlled records, clocks and signals."""
+"""Shutdown ordering through Agent.close with inert children and signal helpers."""
 
 import math
-import signal
 import subprocess
-from dataclasses import replace
+from collections import deque
 from types import SimpleNamespace
 
 import pytest
 
-from sakshi_acp import AgentNotEnded, Ending, RunAs, StartRefused, processes, session
-from sakshi_acp.platforms import ProcessRecord
+from sakshi_acp import AgentNotEnded, Ending, RunAs, processes, session
 
-RUN_AS = RunAs(prefix=("prefix", "--"), path="/usr/bin:/bin", start_dir="/srv/agent")
-RECORD = ProcessRecord(101, 100, 501, 1234, "agent")
+RUN_AS = RunAs(("prefix", "--"), "/usr/bin:/bin", "/work")
+TIMEOUT = subprocess.TimeoutExpired("fixture", 0)
+GRACES = [("child-wait", 0.2), "term", ("child-wait", 0.3)]
+FINAL_WAIT = ("child-wait", 5)
 
 
-class Machine:
-    pid = 100
-    returncode = None
-
-    def __init__(self):
-        self.record = RECORD
+class Child:
+    def __init__(self, results, pid=100):
+        self.pid = pid
+        self.results = deque(results)
         self.events = []
-        self.now = 0.0
-        self.sleeps = 0
-        self.ending = Ending(input_grace=0.2, term_grace=0.3)
-        self.reap_timeout = False
-        self.exits_on = None
-        self.read_error = None
-        self.kill_error = None
-
-    def poll(self):
-        self.events.append("poll")
-        return self.returncode
-
-    def read(self, pid):
-        assert pid == RECORD.pid
-        assert self.events[-1] == "poll"
-        self.events.append("read")
-        if self.read_error:
-            raise self.read_error
-        return self.record
-
-    def close_input(self):
-        self.events.append("close-input")
-        if self.exits_on == "input":
-            self.record = None
-
-    def terminate(self):
-        self.events.append("terminate")
-        if self.exits_on == "terminate":
-            self.record = None
-        self.returncode = -15
-
-    def kill(self, pid, sig):
-        assert self.record == RECORD
-        assert self.events[-1] == "read"
-        assert (pid, sig) == (RECORD.pid, signal.SIGKILL)
-        self.events.append("kill")
-        if self.exits_on in ("kill", "race"):
-            self.record = None
-        if self.kill_error:
-            raise self.kill_error
-
-    def sleep(self, duration):
-        self.sleeps += 1
-        assert self.sleeps <= 100, "shutdown kept polling past the expected bound"
-        assert math.isfinite(duration) and duration > 0
-        self.now += duration
+        self.stdin = SimpleNamespace(close=lambda: self.events.append("input"))
+        self.stdout = SimpleNamespace(close=lambda: self.events.append("output"))
 
     def wait(self, *, timeout):
-        assert timeout == 5
-        self.events.append("reap")
-        if self.reap_timeout:
-            raise subprocess.TimeoutExpired("wrapper", timeout)
-
-    def end(self, run_as=None):
-        def retry():
-            self.end(run_as)
-
-        self.ending.end(self, self.close_input, run_as, self, RECORD, retry=retry)
-
-    def actions(self):
-        return [event for event in self.events if event not in ("poll", "read")]
-
-
-@pytest.fixture
-def machine(monkeypatch):
-    def unexpected_helper(*args, **kwargs):
-        pytest.fail("unexpected signal helper")
-
-    machine = Machine()
-    monkeypatch.setattr(processes, "time", SimpleNamespace(monotonic=lambda: machine.now, sleep=machine.sleep))
-    monkeypatch.setattr(processes, "os", SimpleNamespace(kill=machine.kill))
-    monkeypatch.setattr(processes.subprocess, "run", unexpected_helper)
-    return machine
-
-
-@pytest.mark.parametrize(("exits_on", "signals"), [("input", []), ("terminate", ["terminate"])])
-def test_graceful_exit(machine, exits_on, signals):
-    machine.exits_on = exits_on
-    machine.end()
-    assert machine.actions() == ["close-input", *signals, "reap"]
-
-
-def test_a_live_child_is_killed_after_its_wrapper_exits(machine):
-    machine.exits_on = "kill"
-    machine.record = replace(RECORD, parent=1)
-    machine.end()
-    assert machine.actions() == ["close-input", "terminate", "kill", "reap"]
-    assert machine.now == pytest.approx(0.5)
-
-
-def test_wrapper_already_reaped(machine):
-    machine.returncode = 0
-    machine.exits_on = "kill"
-    machine.end()
-    assert machine.actions() == ["close-input", "kill", "reap"]
-
-
-def test_reused_pid_proves_the_original_exited(machine):
-    machine.record = replace(RECORD, started=RECORD.started + 1)
-    machine.end()
-    assert machine.actions() == ["close-input", "reap"]
-
-
-def test_unreadable_identity_is_retriable(machine):
-    machine.read_error = PermissionError("unreadable identity")
-    with pytest.raises(AgentNotEnded, match="unreadable identity") as failure:
-        machine.end()
-    assert machine.actions() == ["close-input"]
-    machine.read_error = None
-    machine.exits_on = "input"
-    failure.value.close()
-    assert machine.actions()[-2:] == ["close-input", "reap"]
-
-
-@pytest.mark.parametrize("disappears", [True, False])
-def test_kill_lookup_race_requires_fresh_evidence(machine, disappears):
-    machine.kill_error = ProcessLookupError()
-    if disappears:
-        machine.exits_on = "race"
-        machine.end()
-        assert machine.events[-4:] == ["kill", "poll", "read", "reap"]
-    else:
-        with pytest.raises(AgentNotEnded, match="timed out proving"):
-            machine.end()
-
-
-def test_kill_permission_denial(machine):
-    machine.kill_error = PermissionError("permission denied")
-    with pytest.raises(AgentNotEnded, match="permission denied"):
-        machine.end()
-
-
-@pytest.mark.parametrize("outcome", ["success", "failure", "timeout"])
-def test_run_as_kill_uses_a_checked_bounded_helper(machine, monkeypatch, outcome):
-    def run(argv, *, timeout, check, stdout, stderr):
-        machine.events.append("helper")
-        assert argv == [*RUN_AS.prefix, "/bin/kill", "-KILL", str(RECORD.pid)]
-        assert timeout == 5 and check
-        if outcome == "failure":
-            raise subprocess.CalledProcessError(1, argv)
-        if outcome == "timeout":
-            raise subprocess.TimeoutExpired(argv, timeout)
-        machine.record = None
-
-    monkeypatch.setattr(processes.subprocess, "run", run)
-    if outcome == "success":
-        machine.end(RUN_AS)
-        assert machine.actions() == ["close-input", "terminate", "helper", "reap"]
-    else:
-        with pytest.raises(AgentNotEnded, match="helper (exited|timed out)"):
-            machine.end(RUN_AS)
-        assert machine.actions() == ["close-input", "terminate", "helper"]
-
-
-def test_successful_kill_without_disappearance_times_out(machine):
-    with pytest.raises(AgentNotEnded, match="timed out proving"):
-        machine.end()
-    assert machine.now == pytest.approx(5.5)
-
-
-def test_wrapper_reap_is_bounded(machine):
-    machine.exits_on = "input"
-    machine.reap_timeout = True
-    with pytest.raises(AgentNotEnded, match="timed out reaping"):
-        machine.end()
-
-
-@pytest.mark.parametrize("field", ["input_grace", "term_grace"])
-def test_mutated_recorded_grace_is_retriable(machine, field):
-    machine.ending.input_grace = machine.ending.term_grace = 0
-    setattr(machine.ending, field, math.nan)
-    machine.exits_on = "kill"
-
-    with pytest.raises(AgentNotEnded, match=field) as failure:
-        machine.end()
-    assert machine.events == []
-
-    setattr(machine.ending, field, 0)
-    failure.value.close()
-    assert machine.actions() == ["close-input", "terminate", "kill", "reap"]
-    assert machine.sleeps == 0
-
-
-def test_recorded_cleanup_uses_graces_captured_before_closing_input(machine, monkeypatch):
-    original_close = machine.close_input
-
-    def close_input():
-        original_close()
-        machine.ending.input_grace = machine.ending.term_grace = math.nan
-
-    monkeypatch.setattr(machine, "close_input", close_input)
-    machine.exits_on = "kill"
-    machine.end()
-    assert machine.actions() == ["close-input", "terminate", "kill", "reap"]
-    assert machine.now == pytest.approx(0.5)
-
-
-class UnverifiedChild:
-    def __init__(self, ending):
-        self.ending = ending
-        self.events = []
-        self.stdin = SimpleNamespace(close=self.close_input)
-        self.stdout = SimpleNamespace(close=lambda: self.events.append("close-output"))
-        self.killed = False
-
-    def close_input(self):
-        self.events.append("close-input")
-        self.ending.input_grace = self.ending.term_grace = math.nan
-
-    def wait(self, *, timeout):
-        assert timeout == (5 if self.killed else 0)
-        self.events.append(("wait", timeout))
-        if not self.killed:
-            raise subprocess.TimeoutExpired("child", timeout)
+        self.events.append(("child-wait", timeout))
+        result = self.results.popleft()
+        if isinstance(result, BaseException):
+            raise result
+        self.returncode = result
+        return result
 
     def terminate(self):
-        self.events.append("terminate")
+        self.events.append("term")
 
     def kill(self):
         self.events.append("kill")
-        self.killed = True
+
+
+@pytest.fixture
+def agent_for(monkeypatch):
+    def unexpected_helper(*args, **kwargs):
+        pytest.fail("unexpected group signal dispatch")
+
+    monkeypatch.setattr(processes.subprocess, "Popen", unexpected_helper)
+    monkeypatch.setattr(session, "Connection", lambda child, *args, **kwargs: SimpleNamespace(
+        close_input=lambda: child.events.append("input"),
+        close_stdout=lambda: child.events.append("output"),
+        start_workers=lambda: None,
+        request=lambda *args: {},
+    ))
+
+    def start(child, *, run_as=RUN_AS, ending=None):
+        monkeypatch.setattr(session, "spawn", lambda *args: child)
+        return session.start("claude", run_as=run_as, ending=ending or Ending(0.2, 0.3))
+
+    return start
+
+
+def install_helper(monkeypatch, child, *results):
+    outcomes = iter(results)
+
+    def wait(*, timeout):
+        child.events.append(("helper-wait", timeout))
+        outcome = next(outcomes)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    def launch(argv, *, stdin, stdout, stderr, start_new_session):
+        assert start_new_session is True
+        assert (stdin, stdout, stderr) == (subprocess.DEVNULL,) * 3
+        assert argv == [*RUN_AS.prefix, "/bin/kill", "-KILL", "--", f"-{child.pid}"]
+        child.events.append("helper")
+        return SimpleNamespace(wait=wait)
+
+    monkeypatch.setattr(processes.subprocess, "Popen", launch)
+
+
+@pytest.mark.parametrize(("results", "events"), [
+    ([0], [("child-wait", 0.2)]),
+    ([TIMEOUT, -15], GRACES),
+])
+def test_successful_wait_stops_escalation(agent_for, results, events):
+    child = Child(results)
+    agent = agent_for(child)
+    agent.close()
+    agent.close()
+    assert agent.ended
+    assert child.events == ["input", *events, "output"]
+
+
+def test_direct_kill_after_two_graces(agent_for):
+    child = Child([TIMEOUT, TIMEOUT, -9])
+    agent = agent_for(child, run_as=None)
+    agent.close()
+    assert child.events == ["input", *GRACES, "kill", FINAL_WAIT, "output"]
+
+
+@pytest.mark.parametrize("pid", [-10, -1, 0, 1, True, 2.0, "100"])
+def test_invalid_group_id_blocks_dispatch(agent_for, pid):
+    child = Child([TIMEOUT, TIMEOUT], pid=pid)
+    agent = agent_for(child)
+    with pytest.raises(AgentNotEnded, match="invalid process group ID"):
+        agent.close()
+    assert child.events == ["input", *GRACES]
+    assert not agent.ended
+
+
+@pytest.mark.parametrize(("outcome", "error"), [
+    (TIMEOUT, AgentNotEnded),
+    (KeyboardInterrupt(), KeyboardInterrupt),
+    (OSError("helper wait failed"), AgentNotEnded),
+])
+def test_retry_waits_for_held_helper_before_child(agent_for, monkeypatch, outcome, error):
+    child = Child([TIMEOUT, TIMEOUT, -9])
+    agent = agent_for(child)
+    install_helper(monkeypatch, child, outcome, 0)
+    with pytest.raises(error) as failure:
+        agent.close()
+    assert not agent.ended
+    first_attempt = ["input", *GRACES, "helper", ("helper-wait", 5)]
+    assert child.events == first_attempt
+    retry = failure.value.close if isinstance(failure.value, AgentNotEnded) else agent.close
+    retry()
+    assert agent.ended
+    assert child.events == [*first_attempt, ("helper-wait", 5), FINAL_WAIT, "output"]
+
+
+def test_nonzero_helper_status_reports_failure_and_allows_retry(agent_for, monkeypatch):
+    child = Child([TIMEOUT, TIMEOUT, 0])
+    agent = agent_for(child)
+    install_helper(monkeypatch, child, 7)
+    with pytest.raises(AgentNotEnded, match="helper exited with status 7") as failure:
+        agent.close()
+    assert child.events == ["input", *GRACES, "helper", ("helper-wait", 5)]
+    assert not agent.ended
+    failure.value.close()
+    assert child.events[-3:] == ["input", ("child-wait", 0.2), "output"]
+
+
+@pytest.mark.parametrize(("outcome", "error"), [(TIMEOUT, AgentNotEnded), (KeyboardInterrupt(), KeyboardInterrupt)])
+def test_lingering_launcher_retries_only_final_wait(agent_for, monkeypatch, outcome, error):
+    child = Child([TIMEOUT, TIMEOUT, outcome, 0])
+    agent = agent_for(child)
+    install_helper(monkeypatch, child, 0)
+    with pytest.raises(error) as failure:
+        agent.close()
+    assert not agent.ended
+    first_attempt = ["input", *GRACES, "helper", ("helper-wait", 5), FINAL_WAIT]
+    assert child.events == first_attempt
+    retry = failure.value.close if isinstance(failure.value, AgentNotEnded) else agent.close
+    retry()
+    assert agent.ended
+    assert child.events == [*first_attempt, FINAL_WAIT, "output"]
+
+
+def test_agents_sharing_ending_have_independent_progress(agent_for, monkeypatch):
+    ending = Ending(0.2, 0.3)
+    child = Child([TIMEOUT, TIMEOUT, 0])
+    first = agent_for(child, ending=ending)
+    second_child = Child([0], pid=200)
+    second = agent_for(second_child, ending=ending)
+    install_helper(monkeypatch, child, TIMEOUT, 0)
+
+    with pytest.raises(AgentNotEnded) as failure:
+        first.close()
+    second.close()
+    assert second_child.events == ["input", ("child-wait", 0.2), "output"]
+    assert second.ended and not first.ended
+    failure.value.close()
+    assert first.ended
+    assert child.events == ["input", *GRACES, "helper", ("helper-wait", 5),
+                            ("helper-wait", 5), FINAL_WAIT, "output"]
 
 
 @pytest.mark.parametrize("field", ["input_grace", "term_grace"])
-def test_mutated_unverified_grace_is_retriable(monkeypatch, field):
-    def refuse_launch(*args):
-        raise StartRefused("launch", {"message": "unverified child"})
+@pytest.mark.parametrize("invalid", [math.nan, math.inf, -math.inf, -1])
+def test_graces_must_be_finite_and_nonnegative(field, invalid):
+    with pytest.raises(ValueError, match=field):
+        Ending(**{field: invalid})
 
-    ending = Ending(input_grace=0, term_grace=0)
+
+@pytest.mark.parametrize("field", ["input_grace", "term_grace"])
+def test_mutated_grace_is_retriable(agent_for, field):
+    ending = Ending(0, 0)
+    child = Child([TIMEOUT, TIMEOUT, 0])
+    agent = agent_for(child, run_as=None, ending=ending)
     setattr(ending, field, math.nan)
-    child = UnverifiedChild(ending)
-    monkeypatch.setattr(session, "spawn", lambda *args: child)
-    monkeypatch.setattr(session, "process_reader", lambda: None)
-    monkeypatch.setattr(session, "launch_record", refuse_launch)
-
     with pytest.raises(AgentNotEnded, match=field) as failure:
-        session.start("claude", ending=ending)
+        agent.close()
     assert child.events == []
-
     setattr(ending, field, 0)
     failure.value.close()
-    assert child.events == [
-        "close-input", "close-output", ("wait", 0), "terminate", ("wait", 0), "kill", ("wait", 5),
-    ]
+    assert child.events == ["input", ("child-wait", 0), "term", ("child-wait", 0),
+                            "kill", FINAL_WAIT, "output"]
+
+
+def test_waits_use_graces_snapshotted_before_input_close(agent_for):
+    ending = Ending(0.2, 0.3)
+    child = Child([TIMEOUT, -15])
+    agent = agent_for(child, ending=ending)
+
+    def close_input():
+        ending.input_grace = ending.term_grace = math.nan
+
+    agent.connection.close_input = close_input
+    agent.close()
+    assert child.events == [*GRACES, "output"]
+
+
+def test_failed_start_retains_helper_and_chains_start_failure(agent_for, monkeypatch):
+    child = Child([TIMEOUT, TIMEOUT, 0])
+    install_helper(monkeypatch, child, TIMEOUT, 0)
+    startup_failure = RuntimeError("connection construction failed")
+
+    def fail(*args, **kwargs):
+        raise startup_failure
+
+    monkeypatch.setattr(session, "Connection", fail)
+    with pytest.raises(AgentNotEnded, match="helper timed out") as failure:
+        agent_for(child)
+    assert failure.value.__cause__ is startup_failure
+    assert child.events == ["input", *GRACES, "helper", ("helper-wait", 5)]
+    failure.value.close()
+    assert child.events[-3:] == [("helper-wait", 5), FINAL_WAIT, "output"]

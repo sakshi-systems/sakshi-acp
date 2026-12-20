@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import threading
-import time
 from contextlib import contextmanager
 from copy import deepcopy
 from typing import Any, Callable, Iterator, Sequence, cast
 
 from . import permissions
 from .agents import AgentProfile, profile
-from .platforms import ProcessRecord, process_reader
-from .processes import (LAUNCH_TIMEOUT, Ending, RunAs, acknowledge_launch, launch_record, spawn,
-                        stop_unverified_launch)
+from .platforms import check_platform
+from .processes import Ending, RunAs, Shutdown, spawn
 from .rpc import Connection, RpcError
 from .types import AgentNotEnded, Fault, Given, StartRefused, ToolCall, TurnResult
 
@@ -43,15 +41,11 @@ class Agent:
         self._sessions_lock = threading.Lock()
         self._end_lock = threading.Lock()
         self._ended = False
-        self._process_record: ProcessRecord | None = None
-        self._process_reader = process_reader()
+        self._shutdown = Shutdown()
+        check_platform()
         initializing = False
         try:
             self.process = spawn(command or agent_profile.command, run_as, agent_env)
-            deadline = time.monotonic() + LAUNCH_TIMEOUT if run_as is not None else None
-            self._process_record = launch_record(self.process, self._process_reader, deadline)
-            if deadline is not None:
-                acknowledge_launch(self.process, deadline)
             self.connection = Connection(self.process, self._on_request, self._on_notification,
                                          start_workers=False)
             self.connection.start_workers()
@@ -73,11 +67,6 @@ class Agent:
             if initializing and isinstance(exc, RpcError):
                 raise StartRefused("initialize", exc.as_dict()) from None
             raise
-
-    @property
-    def process_record(self) -> ProcessRecord | None:
-        """The original verified identity of the agent process."""
-        return self._process_record
 
     def __enter__(self) -> Agent:
         return self
@@ -141,32 +130,23 @@ class Agent:
             raise
 
     def close(self) -> None:
-        """Close input and prove the recorded agent has exited."""
+        """Close input and wait for the started child to exit."""
         with self._end_lock:
             if self._ended:
                 return
             if not hasattr(self, "process"):
                 self._ended = True
                 return
-            if self._process_record is None:
-                try:
-                    stop_unverified_launch(self.process,
-                                           getattr(self._ending, "input_grace", Ending.input_grace),
-                                           getattr(self._ending, "term_grace", Ending.term_grace))
-                except Exception as exc:
-                    raise AgentNotEnded(f"could not reap unverified launch: {exc}", self.close) from exc
-            else:
-                connection = getattr(self, "connection", None)
-                close_input = self.process.stdin.close if connection is None else connection.close_input
-                self._ending.end(self.process, close_input, self.run_as, self._process_reader,
-                                 self._process_record, retry=self.close)
-                try:
-                    if connection is None:
-                        self.process.stdout.close()
-                    else:
-                        connection.close_stdout()
-                except Exception as exc:
-                    raise AgentNotEnded(f"could not close launch stdout: {exc}", self.close) from exc
+            connection = getattr(self, "connection", None)
+            close_input = self.process.stdin.close if connection is None else connection.close_input
+            self._shutdown.end(self.process, close_input, self.run_as, self._ending, retry=self.close)
+            try:
+                if connection is None:
+                    self.process.stdout.close()
+                else:
+                    connection.close_stdout()
+            except Exception as exc:
+                raise AgentNotEnded(f"could not close launch stdout: {exc}", self.close) from exc
             self._ended = True
 
     def fault(self, error: RpcError, tool_calls: list[ToolCall]) -> Fault:

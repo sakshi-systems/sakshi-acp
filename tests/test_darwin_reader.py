@@ -1,14 +1,10 @@
-"""Verify Darwin process records against ps, os, and controlled native calls."""
+"""Verify Darwin process records with controlled native calls."""
 
 import ctypes
-import errno
 import os
 import struct
-import subprocess
 import sys
 from dataclasses import replace
-from datetime import timezone
-from email.utils import parsedate_to_datetime
 
 import pytest
 
@@ -19,39 +15,6 @@ if sys.platform != "darwin":
     pytest.skip("Darwin process reader requires macOS", allow_module_level=True)
 
 from sakshi_acp.platforms import darwin
-
-
-def test_current_process_matches_os_and_ps():
-    reader = process_reader()
-    pid = os.getpid()
-    record = reader.read(pid)
-    assert record is not None
-    assert (record.pid, record.parent, record.uid) == (pid, os.getppid(), os.getuid())
-
-    env = {**os.environ, "LC_ALL": "C", "TZ": "UTC"}
-    command = subprocess.check_output(["ps", "-p", str(pid), "-o", "comm="], text=True, env=env)
-    # uv invokes Python through a symlink, which ps can report as the command path.
-    assert record.command_name == os.path.basename(os.path.realpath(command.strip()))[:16]
-    start = subprocess.check_output(["ps", "-p", str(pid), "-o", "lstart="], text=True, env=env)
-    ps_start = parsedate_to_datetime(start.strip()).replace(tzinfo=timezone.utc)
-    assert int(ps_start.timestamp()) * 1_000_000 <= record.started <= reader.now()
-
-    assert reader.read(pid) == record
-    assert record in reader.of_user(os.getuid())
-
-
-def test_child_is_listed_until_it_exits_and_is_reaped():
-    reader = process_reader()
-    command = [sys.executable, "-c", "import sys; sys.stdin.read()"]
-    with subprocess.Popen(command, stdin=subprocess.PIPE) as child:
-        try:
-            records = reader.children(os.getpid())
-            assert child.pid in [record.pid for record in records]
-            child.communicate(timeout=5)
-            assert reader.read(child.pid) is None
-        finally:
-            if child.poll() is None:
-                child.kill()
 
 
 def test_process_record_identity_uses_pid_and_start():
@@ -67,75 +30,6 @@ def test_process_record_identity_uses_pid_and_start():
     assert replace(record, started=457) != record
 
 
-def test_children_filters_vanished_and_reparented_processes(monkeypatch):
-    parent = 100
-    valid = ProcessRecord(101, parent, 501, 456, "python")
-    reparented = ProcessRecord(103, 1, 501, 456, "python")
-
-    def list_children(pid, buffer, size):
-        assert pid == parent
-        buffer[:3] = [101, 102, 103]
-        return 3
-
-    reader = darwin.DarwinReader()
-    monkeypatch.setattr(darwin, "_proc_listchildpids", list_children)
-    monkeypatch.setattr(reader, "read", {101: valid, 102: None, 103: reparented}.__getitem__)
-    assert reader.children(parent) == [valid]
-
-
-@pytest.mark.parametrize("error", [None, errno.EPERM])
-def test_zero_child_count_uses_errno_from_the_current_call(monkeypatch, error):
-    def list_children(pid, buffer, size):
-        assert ctypes.get_errno() == 0
-        if error is not None:
-            ctypes.set_errno(error)
-        return 0
-
-    monkeypatch.setattr(darwin, "_proc_listchildpids", list_children)
-    reader = darwin.DarwinReader()
-    previous = ctypes.get_errno()
-    try:
-        ctypes.set_errno(errno.EINVAL)
-        if error is None:
-            assert reader.children(100) == []
-        else:
-            with pytest.raises(OSError) as raised:
-                reader.children(100)
-            assert raised.value.errno == error
-    finally:
-        ctypes.set_errno(previous)
-
-
-def test_children_retries_a_full_buffer_before_reading_pids(monkeypatch):
-    parent = 100
-    sizes = []
-    reads = []
-    final_pids = list(range(201, 221))
-
-    def list_children(pid, buffer, size):
-        assert pid == parent
-        assert ctypes.get_errno() == 0
-        sizes.append(size)
-        if len(sizes) == 1:
-            buffer[:] = list(range(101, 117))
-            ctypes.set_errno(errno.EINVAL)
-            return len(buffer)
-        buffer[:len(final_pids)] = final_pids
-        return len(final_pids)
-
-    def read(pid):
-        reads.append(pid)
-        return ProcessRecord(pid, parent, 501, 456, "python")
-
-    reader = darwin.DarwinReader()
-    monkeypatch.setattr(darwin, "_proc_listchildpids", list_children)
-    monkeypatch.setattr(reader, "read", read)
-    records = reader.children(parent)
-    assert sizes == [16 * ctypes.sizeof(ctypes.c_int), 32 * ctypes.sizeof(ctypes.c_int)]
-    assert reads == final_pids
-    assert [record.pid for record in records] == final_pids
-
-
 @pytest.mark.parametrize(("uid", "mib_uid"), [(501, 501), (0xFFFF_FFFF, -1)])
 def test_of_user_returns_matching_real_uids_and_preserves_command_bytes(monkeypatch, uid, mib_uid):
     command = b"worker-1234567\xe2\x82"
@@ -148,6 +42,8 @@ def test_of_user_returns_matching_real_uids_and_preserves_command_bytes(monkeypa
         struct.pack_into("=i", payload, offset + 40, pid)
         struct.pack_into("=I", payload, offset + 392, record_uid)
         payload[offset + 243:offset + 243 + len(name)] = name
+    struct.pack_into("=qi", payload, 0, 1_700_000_000, 321)
+    struct.pack_into("=i", payload, 560, 42)
     payload[1296 + 248] = ord("x")  # Bytes after the command's first NUL are ignored.
 
     calls = []
@@ -169,7 +65,14 @@ def test_of_user_returns_matching_real_uids_and_preserves_command_bytes(monkeypa
     assert [record.pid for record in records] == [123, 125]
     assert [record.uid for record in records] == [uid, uid]
     assert os.fsencode(records[0].command_name) == command
+    assert records[0].parent == 42
+    assert records[0].started == 1_700_000_000_000_321
     assert records[1].command_name == "next"
+
+
+def test_clock_uses_epoch_microseconds(monkeypatch):
+    monkeypatch.setattr(darwin.time, "time_ns", lambda: 1_700_000_000_000_321_999)
+    assert darwin.DarwinReader().now() == 1_700_000_000_000_321
 
 
 def test_factory_selects_darwin_and_refuses_other_platforms(monkeypatch):

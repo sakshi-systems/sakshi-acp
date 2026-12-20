@@ -44,7 +44,7 @@ done < /proc/self/status || exit 1
                     raise ValueError("Missing btime in proc stat")
         return self._boot_time
 
-    def read(self, pid: int) -> ProcessRecord | None:
+    def _read(self, pid: int) -> ProcessRecord | None:
         try:
             # Keep both reads tied to the same process even if its PID is reused.
             directory = os.open(self._proc_root / str(pid), os.O_RDONLY | os.O_DIRECTORY)
@@ -76,12 +76,9 @@ done < /proc/self/status || exit 1
     def _records(self) -> Iterator[ProcessRecord]:
         for entry in self._proc_root.iterdir():
             if entry.name.isascii() and entry.name.isdecimal():
-                record = self.read(int(entry.name))
+                record = self._read(int(entry.name))
                 if record is not None:
                     yield record
-
-    def children(self, pid: int) -> list[ProcessRecord]:
-        return [record for record in self._records() if record.parent == pid]
 
     def of_user(self, uid: int) -> list[ProcessRecord]:
         return [record for record in self._records() if record.uid == uid]

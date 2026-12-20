@@ -1,4 +1,4 @@
-"""Run one live turn, then verify that the recorded agent process disappeared.
+"""Run one live turn, then confirm that the started child exited.
 
 Not run by the unit tests. It needs the agents installed and signed in, and spends a real turn each.
 
@@ -16,7 +16,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 import sakshi_acp  # noqa: E402
-from sakshi_acp import platforms  # noqa: E402
 
 PROMPT = "Create a file named hello.txt containing the single word hi. Reply with only: done"
 
@@ -61,39 +60,18 @@ def main() -> int:
     except Exception as exc:
         report[stage] = f"{type(exc).__name__}: {exc}"
     finally:
+        closing = time.monotonic()
         try:
-            original = agent.process_record
+            agent.close()
         except Exception as exc:
-            original = None
-            report["observation_error"] = f"{type(exc).__name__}: {exc}"
+            report["close_error"] = f"{type(exc).__name__}: {exc}"
         finally:
-            closing = time.monotonic()
-            try:
-                agent.close()
-            except Exception as exc:
-                report["close_error"] = f"{type(exc).__name__}: {exc}"
-            finally:
-                report["seconds_to_end"] = round(time.monotonic() - closing, 2)
-
-        if original is None:
-            report["process_observation"] = "error" if "observation_error" in report else "missing_record"
-        else:
-            report.update(process_pid=original.pid, process_started=original.started)
-            try:
-                observed = platforms.process_reader().read(original.pid)
-            except Exception as exc:
-                report["process_observation"] = "error"
-                report["observation_error"] = f"{type(exc).__name__}: {exc}"
-            else:
-                if observed is None:
-                    report["process_observation"] = "absent"
-                else:
-                    report["observed_process_started"] = observed.started
-                    report["process_observation"] = "survived" if observed == original else "reused"
+            report["seconds_to_end"] = round(time.monotonic() - closing, 2)
+        report["process_returncode"] = agent.process.returncode
         report["seconds"] = round(time.monotonic() - began, 2)
     print(json.dumps(report, indent=1, default=str))
     if (report.get("stop_reason") == "end_turn" and "close_error" not in report
-            and report["process_observation"] in {"absent", "reused"}):
+            and report["process_returncode"] is not None):
         return 0
     return 1
 
