@@ -170,8 +170,15 @@ def acknowledge_launch(process: subprocess.Popen, deadline: float) -> None:
         raise _refuse_launch("could not send the launch acknowledgment") from None
 
 
+def _validate_grace(name: str, grace: float) -> None:
+    if not math.isfinite(grace) or grace < 0:
+        raise ValueError(f"{name} must be finite and nonnegative")
+
+
 def stop_unverified_launch(process: subprocess.Popen, input_grace: float, term_grace: float) -> None:
     """Close the launch pipes and reap the owned child using its handle."""
+    _validate_grace("input_grace", input_grace)
+    _validate_grace("term_grace", term_grace)
     try:
         try:
             process.stdin.close()
@@ -242,6 +249,10 @@ class Ending:
     input_grace: float = 5.0
     term_grace: float = 5.0
 
+    def __post_init__(self) -> None:
+        _validate_grace("input_grace", self.input_grace)
+        _validate_grace("term_grace", self.term_grace)
+
     def end(self, process: subprocess.Popen, close_input: Callable[[], None], run_as: RunAs | None,
             reader: ProcessReaderProtocol, record: ProcessRecord, *, retry: Callable[[], None]) -> None:
         try:
@@ -253,15 +264,18 @@ class Ending:
 
     def _end(self, process: subprocess.Popen, close_input: Callable[[], None], run_as: RunAs | None,
              reader: ProcessReaderProtocol, record: ProcessRecord) -> None:
+        input_grace, term_grace = self.input_grace, self.term_grace
+        _validate_grace("input_grace", input_grace)
+        _validate_grace("term_grace", term_grace)
         close_input()
-        if not _wait_for_exit(process, reader, record, self.input_grace):
+        if not _wait_for_exit(process, reader, record, input_grace):
             if _agent_present(process, reader, record) and process.poll() is None:
                 try:
                     process.terminate()
                 except ProcessLookupError:
                     # The wrapper can disappear while its child stays alive.
                     pass
-            if not _wait_for_exit(process, reader, record, self.term_grace):
+            if not _wait_for_exit(process, reader, record, term_grace):
                 if _agent_present(process, reader, record):
                     try:
                         _kill_agent(record.pid, run_as)

@@ -1,5 +1,6 @@
 """Proof-based cleanup with controlled records, clocks and signals."""
 
+import math
 import signal
 import subprocess
 from dataclasses import replace
@@ -7,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from sakshi_acp import AgentNotEnded, Ending, RunAs, processes
+from sakshi_acp import AgentNotEnded, Ending, RunAs, StartRefused, processes, session
 from sakshi_acp.platforms import ProcessRecord
 
 RUN_AS = RunAs(prefix=("prefix", "--"), path="/usr/bin:/bin", start_dir="/srv/agent")
@@ -22,6 +23,8 @@ class Machine:
         self.record = RECORD
         self.events = []
         self.now = 0.0
+        self.sleeps = 0
+        self.ending = Ending(input_grace=0.2, term_grace=0.3)
         self.reap_timeout = False
         self.exits_on = None
         self.read_error = None
@@ -61,6 +64,9 @@ class Machine:
             raise self.kill_error
 
     def sleep(self, duration):
+        self.sleeps += 1
+        assert self.sleeps <= 100, "shutdown kept polling past the expected bound"
+        assert math.isfinite(duration) and duration > 0
         self.now += duration
 
     def wait(self, *, timeout):
@@ -73,8 +79,7 @@ class Machine:
         def retry():
             self.end(run_as)
 
-        Ending(input_grace=0.2, term_grace=0.3).end(
-            self, self.close_input, run_as, self, RECORD, retry=retry)
+        self.ending.end(self, self.close_input, run_as, self, RECORD, retry=retry)
 
     def actions(self):
         return [event for event in self.events if event not in ("poll", "read")]
@@ -82,9 +87,13 @@ class Machine:
 
 @pytest.fixture
 def machine(monkeypatch):
+    def unexpected_helper(*args, **kwargs):
+        pytest.fail("unexpected signal helper")
+
     machine = Machine()
     monkeypatch.setattr(processes, "time", SimpleNamespace(monotonic=lambda: machine.now, sleep=machine.sleep))
     monkeypatch.setattr(processes, "os", SimpleNamespace(kill=machine.kill))
+    monkeypatch.setattr(processes.subprocess, "run", unexpected_helper)
     return machine
 
 
@@ -178,3 +187,82 @@ def test_wrapper_reap_is_bounded(machine):
     machine.reap_timeout = True
     with pytest.raises(AgentNotEnded, match="timed out reaping"):
         machine.end()
+
+
+@pytest.mark.parametrize("field", ["input_grace", "term_grace"])
+def test_mutated_recorded_grace_is_retriable(machine, field):
+    machine.ending.input_grace = machine.ending.term_grace = 0
+    setattr(machine.ending, field, math.nan)
+    machine.exits_on = "kill"
+
+    with pytest.raises(AgentNotEnded, match=field) as failure:
+        machine.end()
+    assert machine.events == []
+
+    setattr(machine.ending, field, 0)
+    failure.value.close()
+    assert machine.actions() == ["close-input", "terminate", "kill", "reap"]
+    assert machine.sleeps == 0
+
+
+def test_recorded_cleanup_uses_graces_captured_before_closing_input(machine, monkeypatch):
+    original_close = machine.close_input
+
+    def close_input():
+        original_close()
+        machine.ending.input_grace = machine.ending.term_grace = math.nan
+
+    monkeypatch.setattr(machine, "close_input", close_input)
+    machine.exits_on = "kill"
+    machine.end()
+    assert machine.actions() == ["close-input", "terminate", "kill", "reap"]
+    assert machine.now == pytest.approx(0.5)
+
+
+class UnverifiedChild:
+    def __init__(self, ending):
+        self.ending = ending
+        self.events = []
+        self.stdin = SimpleNamespace(close=self.close_input)
+        self.stdout = SimpleNamespace(close=lambda: self.events.append("close-output"))
+        self.killed = False
+
+    def close_input(self):
+        self.events.append("close-input")
+        self.ending.input_grace = self.ending.term_grace = math.nan
+
+    def wait(self, *, timeout):
+        assert timeout == (5 if self.killed else 0)
+        self.events.append(("wait", timeout))
+        if not self.killed:
+            raise subprocess.TimeoutExpired("child", timeout)
+
+    def terminate(self):
+        self.events.append("terminate")
+
+    def kill(self):
+        self.events.append("kill")
+        self.killed = True
+
+
+@pytest.mark.parametrize("field", ["input_grace", "term_grace"])
+def test_mutated_unverified_grace_is_retriable(monkeypatch, field):
+    def refuse_launch(*args):
+        raise StartRefused("launch", {"message": "unverified child"})
+
+    ending = Ending(input_grace=0, term_grace=0)
+    setattr(ending, field, math.nan)
+    child = UnverifiedChild(ending)
+    monkeypatch.setattr(session, "spawn", lambda *args: child)
+    monkeypatch.setattr(session, "process_reader", lambda: None)
+    monkeypatch.setattr(session, "launch_record", refuse_launch)
+
+    with pytest.raises(AgentNotEnded, match=field) as failure:
+        session.start("claude", ending=ending)
+    assert child.events == []
+
+    setattr(ending, field, 0)
+    failure.value.close()
+    assert child.events == [
+        "close-input", "close-output", ("wait", 0), "terminate", ("wait", 0), "kill", ("wait", 5),
+    ]
