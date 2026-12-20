@@ -58,7 +58,7 @@ def agent_for(monkeypatch):
     return start
 
 
-def install_helper(monkeypatch, child, *results):
+def install_helper(monkeypatch, child, *results, launch_error=None):
     outcomes = iter(results)
 
     def wait(*, timeout):
@@ -73,9 +73,29 @@ def install_helper(monkeypatch, child, *results):
         assert (stdin, stdout, stderr) == (subprocess.DEVNULL,) * 3
         assert argv == [*RUN_AS.prefix, "/bin/kill", "-KILL", "--", f"-{child.pid}"]
         child.events.append("helper")
+        if launch_error is not None:
+            raise launch_error
         return SimpleNamespace(wait=wait)
 
     monkeypatch.setattr(processes.subprocess, "Popen", launch)
+
+
+def interrupt_helper_assignment(monkeypatch, *, after_store):
+    interrupt = KeyboardInterrupt("interrupted while recording the helper")
+    original_setattr = processes.Shutdown.__setattr__
+    armed = True
+
+    def assign(shutdown, name, value):
+        nonlocal armed
+        if armed and name == "_helper" and value is not None:
+            armed = False
+            if after_store:
+                original_setattr(shutdown, name, value)
+            raise interrupt
+        original_setattr(shutdown, name, value)
+
+    monkeypatch.setattr(processes.Shutdown, "__setattr__", assign)
+    return interrupt
 
 
 @pytest.mark.parametrize(("results", "events"), [
@@ -106,6 +126,61 @@ def test_invalid_group_id_blocks_dispatch(agent_for, pid):
         agent.close()
     assert child.events == ["input", *GRACES]
     assert not agent.ended
+
+
+@pytest.mark.parametrize("interrupt_storage", [True, False], ids=["lost-handle", "creation-error"])
+def test_unrecorded_dispatch_blocks_every_retry(agent_for, monkeypatch, interrupt_storage):
+    child = Child([TIMEOUT, TIMEOUT, 0])
+    agent = agent_for(child)
+    if interrupt_storage:
+        install_helper(monkeypatch, child)
+        interrupt = interrupt_helper_assignment(monkeypatch, after_store=False)
+        with pytest.raises(KeyboardInterrupt) as failure:
+            agent.close()
+        assert failure.value is interrupt
+    else:
+        creation_error = OSError("helper creation failed")
+        install_helper(monkeypatch, child, launch_error=creation_error)
+        with pytest.raises(AgentNotEnded, match="helper creation failed") as failure:
+            agent.close()
+        assert failure.value.__cause__ is creation_error
+
+    first_attempt = ["input", *GRACES, "helper"]
+    assert child.events == first_attempt
+    assert not agent.ended
+    for _ in range(2):
+        with pytest.raises(AgentNotEnded, match="no recorded handle"):
+            agent.close()
+        assert child.events == first_attempt
+        assert not agent.ended
+
+
+@pytest.mark.parametrize("status", [0, 7])
+def test_interrupt_after_storing_helper_retries_its_wait(agent_for, monkeypatch, status):
+    child = Child([TIMEOUT, TIMEOUT, 0])
+    agent = agent_for(child)
+    install_helper(monkeypatch, child, status)
+    interrupt = interrupt_helper_assignment(monkeypatch, after_store=True)
+
+    with pytest.raises(KeyboardInterrupt) as interrupted:
+        agent.close()
+    assert interrupted.value is interrupt
+    assert not agent.ended
+    first_attempt = ["input", *GRACES, "helper"]
+    assert child.events == first_attempt
+
+    settled = [*first_attempt, ("helper-wait", 5)]
+    if status == 0:
+        agent.close()
+        assert child.events == [*settled, FINAL_WAIT, "output"]
+    else:
+        with pytest.raises(AgentNotEnded, match="helper exited with status 7") as failure:
+            agent.close()
+        assert child.events == settled
+        assert not agent.ended
+        failure.value.close()
+        assert child.events == [*settled, "input", ("child-wait", 0.2), "output"]
+    assert agent.ended
 
 
 @pytest.mark.parametrize(("outcome", "error"), [
@@ -225,3 +300,27 @@ def test_failed_start_retains_helper_and_chains_start_failure(agent_for, monkeyp
     assert child.events == ["input", *GRACES, "helper", ("helper-wait", 5)]
     failure.value.close()
     assert child.events[-3:] == [("helper-wait", 5), FINAL_WAIT, "output"]
+
+
+def test_failed_start_preserves_guard_for_unrecorded_dispatch(agent_for, monkeypatch):
+    child = Child([TIMEOUT, TIMEOUT, 0])
+    install_helper(monkeypatch, child)
+    interrupt_helper_assignment(monkeypatch, after_store=False)
+    startup_failure = RuntimeError("connection construction failed")
+
+    def fail(*args, **kwargs):
+        raise startup_failure
+
+    monkeypatch.setattr(session, "Connection", fail)
+    with pytest.raises(AgentNotEnded, match="interrupted while recording the helper") as failure:
+        agent_for(child)
+    assert failure.value.__cause__ is startup_failure
+    first_attempt = ["input", *GRACES, "helper"]
+    assert child.events == first_attempt
+
+    retry = failure.value.close
+    for _ in range(2):
+        with pytest.raises(AgentNotEnded, match="no recorded handle") as guarded:
+            retry()
+        assert guarded.value.close == retry
+        assert child.events == first_attempt

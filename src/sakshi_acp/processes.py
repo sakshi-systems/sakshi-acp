@@ -86,6 +86,7 @@ class Shutdown:
 
     def __init__(self) -> None:
         self._helper: subprocess.Popen | None = None
+        self._helper_dispatch_unrecorded = False
         self._final_wait_pending = False
 
     def end(self, process: subprocess.Popen, close_input: Callable[[], None],
@@ -97,6 +98,9 @@ class Shutdown:
 
     def _end(self, process: subprocess.Popen, close_input: Callable[[], None],
              run_as: RunAs | None, ending: Ending) -> None:
+        if self._helper_dispatch_unrecorded and self._helper is None:
+            raise RuntimeError("run-as KILL helper dispatch has no recorded handle")
+
         if self._helper is None and not self._final_wait_pending:
             input_grace, term_grace = ending.input_grace, ending.term_grace
             _validate_grace("input_grace", input_grace)
@@ -114,14 +118,17 @@ class Shutdown:
                 pid = process.pid
                 if type(pid) is not int or pid < 2:
                     raise ValueError("invalid process group ID")
+                argv = [*run_as.prefix, "/bin/kill", "-KILL", "--", f"-{pid}"]
                 # Terminal Ctrl-C can interrupt close without interrupting the helper.
+                self._helper_dispatch_unrecorded = True
                 self._helper = subprocess.Popen(
-                    [*run_as.prefix, "/bin/kill", "-KILL", "--", f"-{pid}"],
+                    argv,
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     start_new_session=True,
                 )
 
         if self._helper is not None:
+            self._helper_dispatch_unrecorded = False
             # Reaping the leader before the helper exits could free its group ID for reuse.
             try:
                 status = self._helper.wait(timeout=CLEANUP_TIMEOUT)
