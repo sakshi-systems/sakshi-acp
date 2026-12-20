@@ -13,8 +13,8 @@ from types import SimpleNamespace
 import pytest
 
 import sakshi_acp
-from sakshi_acp import platforms, processes, session
-from sakshi_acp.rpc import Connection, RpcError
+from sakshi_acp import platforms, processes, rpc, session
+from sakshi_acp.rpc import Connection, RequestTimeout, RpcError
 
 HERE = Path(__file__).resolve().parent
 WAIT = 15
@@ -66,10 +66,11 @@ class Launch:
         monkeypatch.setattr(processes.subprocess, "Popen", guard_group_dispatch)
         monkeypatch.setattr(session, "spawn", retain_spawn)
 
-    def scripted_command(self):
+    def scripted_command(self, *, initialize=None):
         scenario = self.directory / "scenario.json"
-        scenario.write_text(json.dumps({"initialize": {"result": {"protocolVersion": 1}}}),
-                            encoding="utf-8")
+        if initialize is None:
+            initialize = {"result": {"protocolVersion": 1}}
+        scenario.write_text(json.dumps({"initialize": initialize}), encoding="utf-8")
         return [sys.executable, str(HERE / "fake_agent.py"), str(scenario), str(self.directory / "acp.jsonl")]
 
     def run(self, action):
@@ -78,10 +79,11 @@ class Launch:
         worker.thread.start()
         return worker
 
-    def start(self, command, *, run_as=None, ending=None):
+    def start(self, command, *, run_as=None, ending=None, timeout=None):
         if ending is None:
             ending = sakshi_acp.Ending(input_grace=0.1, term_grace=0.2)
-        return self.run(lambda: sakshi_acp.start("codex", command=command, run_as=run_as, ending=ending))
+        return self.run(lambda: sakshi_acp.start(
+            "codex", command=command, run_as=run_as, ending=ending, timeout=timeout))
 
     def cleanup(self):
         if self.process is not None:
@@ -104,6 +106,216 @@ def launch(tmp_path, monkeypatch):
         yield owner
     finally:
         owner.cleanup()
+
+
+def test_silent_initialize_times_out_and_reaps_child(launch, monkeypatch, startup_clock):
+    log = launch.directory / "acp.jsonl"
+    log.touch()
+
+    def wait_after_peer_records_initialize(delay, original_wait, reply):
+        deadline = time.monotonic() + WAIT / 2
+        while "\n" not in log.read_text(encoding="utf-8"):
+            assert time.monotonic() < deadline, "peer did not record initialize"
+            time.sleep(0.01)
+        return original_wait(delay)
+
+    control_initialize_wait(monkeypatch, wait_after_peer_records_initialize)
+    command = launch.scripted_command(initialize={"wait_for_eof": True})
+    ending = sakshi_acp.Ending(input_grace=2, term_grace=0.2)
+    failed = launch.start(command, timeout=0.05, ending=ending).join()
+    assert isinstance(failed.error, sakshi_acp.StartRefused)
+    assert failed.error.step == "initialize"
+    assert "timed out" in str(failed.error)
+    assert launch.process.returncode == 0
+    messages = log.read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["method"] for line in messages] == ["initialize"]
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), -float("inf"), float("nan")])
+def test_invalid_start_timeout_is_refused_before_spawn(launch, monkeypatch, timeout):
+    def unexpected_spawn(*args):
+        pytest.fail("invalid timeout reached spawn")
+
+    monkeypatch.setattr(session, "spawn", unexpected_spawn)
+    failed = launch.start(launch.scripted_command(), timeout=timeout).join()
+    assert isinstance(failed.error, ValueError)
+
+
+def test_failed_timeout_cleanup_can_be_retried(launch, monkeypatch):
+    times = iter([10, 11])
+    monkeypatch.setattr(session, "monotonic", lambda: next(times))
+    child = SimpleNamespace(stdin=SimpleNamespace(close=lambda: None),
+                            stdout=SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(session, "spawn", lambda *args: child)
+    attempts = []
+
+    def end(shutdown, process, close_input, run_as, ending, *, retry):
+        attempts.append((shutdown, process, close_input, run_as, ending, retry))
+        if len(attempts) == 1:
+            raise sakshi_acp.AgentNotEnded("fixture cleanup failed", retry)
+
+    monkeypatch.setattr(processes.Shutdown, "end", end)
+    failed = launch.start(launch.scripted_command(), timeout=1).join()
+    assert isinstance(failed.error, sakshi_acp.AgentNotEnded)
+    assert isinstance(failed.error.__cause__, RequestTimeout)
+    assert "timed out" in str(failed.error.__cause__)
+    failed.error.close()
+    assert len(attempts) == 2
+    assert attempts[0] == attempts[1]
+    assert attempts[0][1] is child
+
+
+@pytest.fixture
+def startup_clock(monkeypatch):
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(session, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(rpc, "monotonic", lambda: clock.now)
+    return clock
+
+
+def test_expiry_on_child_acquisition_skips_connection(launch, monkeypatch, startup_clock):
+    spawn = session.spawn
+
+    def slow_spawn(*args):
+        child = spawn(*args)
+        startup_clock.now = 10
+        return child
+
+    def unexpected_connection(*args, **kwargs):
+        pytest.fail("expired startup reached connection setup")
+
+    monkeypatch.setattr(session, "spawn", slow_spawn)
+    monkeypatch.setattr(session, "Connection", unexpected_connection)
+    failed = launch.start(launch.scripted_command(), timeout=10).join()
+    assert isinstance(failed.error, sakshi_acp.StartRefused)
+    assert failed.error.step == "initialize"
+    assert "timed out" in str(failed.error)
+    assert launch.process.returncode is not None
+
+
+def control_initialize_wait(monkeypatch, wait, *, after_admit=None):
+    admit = Connection._admit
+
+    def controlled_admit(connection, message, *, request=None):
+        frame = admit(connection, message, request=request)
+        if message.get("method") == "initialize":
+            request_id, pending = request
+            original_wait = pending.done.wait
+
+            def reply(**outcome):
+                connection._dispatch({"jsonrpc": "2.0", "id": request_id, **outcome})
+
+            pending.done.wait = lambda delay: wait(delay, original_wait, reply)
+            if after_admit is not None:
+                after_admit()
+        return frame
+
+    monkeypatch.setattr(Connection, "_admit", controlled_admit)
+
+
+@pytest.mark.parametrize(("admission_time", "remaining"), [(4, 1), (6, 0)])
+def test_initialize_wait_spends_one_budget(launch, monkeypatch, startup_clock, admission_time, remaining):
+    spawn = session.spawn
+    start_workers = Connection.start_workers
+
+    def slow_spawn(*args):
+        child = spawn(*args)
+        startup_clock.now = 1
+        return child
+
+    def slow_setup(connection):
+        start_workers(connection)
+        startup_clock.now = 2
+
+    def wait(delay, original_wait, reply):
+        assert delay == remaining
+        reply(result={"protocolVersion": 1})
+        return original_wait(delay)
+
+    def finish_admission():
+        startup_clock.now = admission_time
+
+    monkeypatch.setattr(session, "spawn", slow_spawn)
+    monkeypatch.setattr(Connection, "start_workers", slow_setup)
+    control_initialize_wait(monkeypatch, wait, after_admit=finish_admission)
+    command = launch.scripted_command(initialize={"wait_for_eof": True})
+    with launch.start(command, timeout=5).result() as agent:
+        assert agent.info == {"protocolVersion": 1}
+
+
+def test_large_initialize_budget_caps_each_wait(launch, monkeypatch, startup_clock):
+    limit = threading.TIMEOUT_MAX
+    delays = []
+
+    def wait(delay, original_wait, reply):
+        delays.append(delay)
+        if len(delays) == 1:
+            startup_clock.now = limit + 1
+            return False
+        reply(result={"protocolVersion": 1})
+        return original_wait(0)
+
+    control_initialize_wait(monkeypatch, wait)
+    command = launch.scripted_command(initialize={"wait_for_eof": True})
+    with launch.start(command, timeout=limit + 3).result():
+        assert delays == [limit, 2]
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_completed_initialize_wait_stands_on_late_wakeup(launch, monkeypatch, startup_clock, refused):
+    result = {"protocolVersion": 1}
+    error = {"code": -123, "message": "initialize rejected"}
+
+    def wait(delay, original_wait, reply):
+        assert delay == 1
+        if refused:
+            reply(error=error)
+        else:
+            reply(result=result)
+        completed = original_wait(0)
+        assert completed
+        startup_clock.now = 2
+        return completed
+
+    control_initialize_wait(monkeypatch, wait)
+    command = launch.scripted_command(initialize={"wait_for_eof": True})
+    worker = launch.start(command, timeout=1)
+    if refused:
+        with pytest.raises(sakshi_acp.StartRefused) as failed:
+            worker.result()
+        assert failed.value.error == error
+        assert launch.process.returncode is not None
+    else:
+        with worker.result() as agent:
+            assert agent.info == result
+
+
+def test_final_initialize_timeout_stands_when_reply_arrives_during_cleanup(
+        launch, monkeypatch, startup_clock):
+    close_input = Connection.close_input
+    replies = []
+
+    def wait(delay, original_wait, reply):
+        assert delay == 1
+        startup_clock.now = 1
+        replies.append((reply, original_wait))
+        return False
+
+    def close_with_reply(connection):
+        reply, original_wait = replies.pop()
+        reply(result={"protocolVersion": 1})
+        assert original_wait(0)
+        close_input(connection)
+
+    control_initialize_wait(monkeypatch, wait)
+    monkeypatch.setattr(Connection, "close_input", close_with_reply)
+    command = launch.scripted_command(initialize={"wait_for_eof": True})
+    failed = launch.start(command, timeout=1).join()
+    assert isinstance(failed.error, sakshi_acp.StartRefused)
+    assert failed.error.step == "initialize"
+    assert "timed out" in str(failed.error)
+    assert not replies
+    assert launch.process.returncode is not None
 
 
 @pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "wrapped"])

@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import math
 import threading
 from contextlib import contextmanager
 from copy import deepcopy
+from time import monotonic
 from typing import Any, Callable, Iterator, Sequence, cast
 
 from . import permissions
 from .agents import AgentProfile, profile
 from .platforms import check_platform
 from .processes import Ending, RunAs, Shutdown, spawn
-from .rpc import Connection, RpcError
+from .rpc import Connection, RequestTimeout, RpcError
 from .types import AgentNotEnded, Fault, Given, StartRefused, ToolCall, TurnResult
 
 UpdateHandler = Callable[[dict], None]
@@ -19,7 +21,8 @@ PROTOCOL_VERSION = 1
 
 
 def start(agent: str, *, run_as: RunAs | None = None, agent_env: dict[str, str] | None = None,
-          command: Sequence[str] | None = None, ending: Ending | None = None) -> Agent:
+          command: Sequence[str] | None = None, ending: Ending | None = None,
+          timeout: float | None = None) -> Agent:
     """Start an agent process by the agent's name and open the protocol with it.
 
     ``command`` replaces the agent's usual start command. On a direct launch, omitting ``agent_env``
@@ -29,15 +32,22 @@ def start(agent: str, *, run_as: RunAs | None = None, agent_env: dict[str, str] 
 
     A run-as prefix controls inheritance, and the launch wrapper applies the supplied values
     after setting ``PATH``.
+
+    ``timeout`` is a positive finite budget in seconds from before launch through the
+    ``initialize`` reply. A blocked launch can overrun it. ``None`` leaves startup unbounded.
+    Failed-start cleanup uses its own waits.
     """
-    return Agent(profile(agent), run_as=run_as, agent_env=agent_env, command=command, ending=Ending() if ending is None else ending)
+    return Agent(profile(agent), run_as=run_as, agent_env=agent_env, command=command,
+                 ending=Ending() if ending is None else ending, timeout=timeout)
 
 
 class Agent:
     """One running agent process. It may hold several sessions."""
 
     def __init__(self, agent_profile: AgentProfile, *, run_as: RunAs | None, agent_env: dict[str, str] | None,
-                 command: Sequence[str] | None, ending: Ending) -> None:
+                 command: Sequence[str] | None, ending: Ending, timeout: float | None = None) -> None:
+        if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError("timeout must be positive and finite")
         self.profile = agent_profile
         self.run_as = run_as
         self.quota: dict | None = None
@@ -50,7 +60,10 @@ class Agent:
         check_platform()
         initializing = False
         try:
+            deadline = None if timeout is None else monotonic() + timeout
             self.process = spawn(command or agent_profile.command, run_as, agent_env)
+            if deadline is not None and monotonic() >= deadline:
+                raise RequestTimeout("timed out before initialize after acquiring the child")
             self.connection = Connection(self.process, self._on_request, self._on_notification,
                                          start_workers=False)
             self.connection.start_workers()
@@ -59,7 +72,7 @@ class Agent:
                 "protocolVersion": PROTOCOL_VERSION,
                 "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
                 "clientInfo": {"name": "sakshi-acp", "version": "0.1.0"},
-            })
+            }, deadline=deadline)
         except BaseException as exc:
             if not hasattr(self, "process"):
                 raise
@@ -69,6 +82,8 @@ class Agent:
                 raise cleanup from exc
             except BaseException as cleanup:
                 raise AgentNotEnded(f"cleanup failed: {cleanup}", self.close) from exc
+            if isinstance(exc, RequestTimeout):
+                raise StartRefused("initialize", {"message": str(exc)}) from None
             if initializing and isinstance(exc, RpcError):
                 raise StartRefused("initialize", exc.as_dict()) from None
             raise

@@ -10,6 +10,7 @@ import threading
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from time import monotonic
 from typing import Any, Callable, Iterator, Literal
 
 from .types import CancelNotSent, SakshiAcpError
@@ -47,6 +48,10 @@ class RpcError(Exception):
 
 class ConnectionClosed(RpcError):
     """The connection ended before the operation completed."""
+
+
+class RequestTimeout(TimeoutError):
+    """The deadline expired while waiting for a request's answer."""
 
 
 @dataclass
@@ -119,8 +124,9 @@ class Connection:
         if threading.current_thread() is self._reader:
             raise SakshiAcpError("a synchronous request cannot run on its connection's reader")
 
-    def request(self, method: str, params: dict, *, prompt_owner: object | None = None) -> Any:
-        """Send a request and wait, without a bound, for its answer."""
+    def request(self, method: str, params: dict, *, prompt_owner: object | None = None,
+                deadline: float | None = None) -> Any:
+        """Send a request and wait for its answer, with an optional monotonic deadline."""
         self.check_request_thread()
         session_id = params["sessionId"] if prompt_owner is not None else None
         with self._lock:
@@ -132,7 +138,16 @@ class Connection:
         pending.owner = prompt_owner
         self._admit({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
                     request=(request_id, pending))
-        pending.done.wait()
+        if deadline is None:
+            pending.done.wait()
+        else:
+            while True:
+                remaining = max(0.0, deadline - monotonic())
+                delay = min(remaining, threading.TIMEOUT_MAX)
+                if pending.done.wait(delay):
+                    break
+                if delay == remaining:
+                    raise RequestTimeout(f"timed out waiting for {method}")
         if pending.error is not None:
             raise pending.error
         return pending.result

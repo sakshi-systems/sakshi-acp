@@ -48,7 +48,7 @@ def agent_for(monkeypatch):
         close_input=lambda: child.events.append("input"),
         close_stdout=lambda: child.events.append("output"),
         start_workers=lambda: None,
-        request=lambda *args: {},
+        request=lambda *args, deadline=None: {},
     ))
 
     def start(child, *, run_as=RUN_AS, ending=None):

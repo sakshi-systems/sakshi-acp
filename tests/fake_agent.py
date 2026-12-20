@@ -7,6 +7,7 @@ A scenario maps a method to its answer: {"result": ...} or {"error": ...}. ``ses
 carry "updates" (session updates sent before the answer) and "ask" (a permission request sent first;
 the client's answer is then sent back as an agent message chunk). With "echo_env", the initialize
 answer reports the values of those environment variables as the agent process sees them.
+An initialize script with "wait_for_eof" records the request and waits for EOF without replying.
 """
 
 import json
@@ -44,6 +45,9 @@ while True:
         continue
     method, params = message["method"], message.get("params", {})
     script = scenario.get(method, {"result": {}})
+    if method == "initialize" and script.get("wait_for_eof"):
+        sys.stdin.read()
+        break
     if method == "initialize" and "echo_env" in scenario:
         script = {"result": {**script.get("result", {}),
                              "env": {name: os.environ.get(name) for name in scenario["echo_env"]}}}
