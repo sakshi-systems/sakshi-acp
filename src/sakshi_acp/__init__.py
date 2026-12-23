@@ -8,7 +8,7 @@ from .types import (AgentNotEnded, CancelNotSent, Fault, FaultKind, Given, Saksh
                     Unsettable)
 from .user_end import UserEndRefused, UserEndReport, UserEndUncertain, end_user
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "AGENTS", "Agent", "AgentNotEnded", "CancelNotSent", "Ending", "Fault", "FaultKind", "Given", "ProcessRecord", "RunAs",

@@ -71,7 +71,7 @@ class Agent:
             self.info = self.connection.request("initialize", {
                 "protocolVersion": PROTOCOL_VERSION,
                 "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
-                "clientInfo": {"name": "sakshi-acp", "version": "0.1.0"},
+                "clientInfo": {"name": "sakshi-acp", "version": "0.2.0"},
             }, deadline=deadline)
         except BaseException as exc:
             if not hasattr(self, "process"):
