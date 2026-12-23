@@ -402,7 +402,7 @@ def test_reader_retires_prompt_before_caller_resumes(monkeypatch, response):
         "cancel": cancel, "wire": cancel_wire, "grace waits": waits, "close attempts": len(closes),
         "successor finished while predecessor held": finished_while_held, "successor error": successor_error,
     } == {
-        "cancel": (True, None, None), "wire": [], "grace waits": [], "close attempts": 0,
+        "cancel": (True, None, None), "wire": [cancel_frame(session)], "grace waits": [], "close attempts": 0,
         "successor finished while predecessor held": False, "successor error": None,
     }
 
@@ -624,6 +624,36 @@ def test_cancel_queues_behind_paused_output(monkeypatch, blocked):
         assert prompt.result().stop_reason == "end_turn"
 
 
+@isolated
+def test_cancel_without_a_prompt_precedes_a_later_prompt(monkeypatch):
+    with writer_gate(monkeypatch) as (armed, paused, release), agent_peer(monkeypatch) as (
+        peer, agent, _, _, _, _
+    ):
+        session = handle(agent)
+        try:
+            armed.set()
+            ordinary = peer.start_request("client/busy")
+            assert paused.wait(WAIT)
+            busy_id = peer.admitted_after()
+            assert outcome(peer.run(session.cancel)) == (True, None, None)
+            prompt = peer.run(lambda: session.prompt("later"))
+            prompt_id = peer.admitted_after(busy_id)
+            assert peer.available_bytes() == b""
+        finally:
+            release.set()
+
+        assert peer.frame() == request_frame(busy_id, "client/busy")
+        peer.send(id=busy_id, result=None)
+        assert ordinary.result() is None
+        assert peer.frame() == cancel_frame(session)
+        frame = peer.frame()
+        assert_prompt(frame, session, "later")
+        assert frame["id"] == prompt_id
+        assert fence(peer) == []
+        reply(peer, prompt_id)
+        assert prompt.result().stop_reason == "end_turn"
+
+
 @pytest.mark.parametrize("failure", ["close", "writer"])
 @isolated
 def test_terminal_failure_delivers_tool_evidence_while_callback_is_held(monkeypatch, failure):
@@ -765,7 +795,7 @@ def test_cancel_during_prompt_encoding(monkeypatch):
             assert encoding.wait(WAIT)
             finished, _, error = outcome(peer.run(session.cancel))
             assert (finished, error) == (True, None)
-            assert fence(peer) == []
+            assert fence(peer) == [cancel_frame(session)]
         finally:
             release.set()
         frame = peer.frame()
@@ -817,6 +847,34 @@ def test_cancel_rechecks_target_after_encoding(monkeypatch, terminal):
         reply(peer, successor_id)
         assert successor.result().stop_reason == "end_turn"
         assert closes == []
+
+
+@isolated
+def test_prompt_admitted_during_cancel_encoding_is_sent_alone(monkeypatch):
+    encoding, release = threading.Event(), threading.Event()
+    encode = rpc._encode
+
+    def hold_encoding(message):
+        if message.get("method") == "session/cancel":
+            encoding.set()
+            assert release.wait(3 * WAIT)
+        return encode(message)
+
+    with agent_peer(monkeypatch) as (peer, agent, _, _, _, _):
+        session = handle(agent)
+        monkeypatch.setattr(rpc, "_encode", hold_encoding)
+        try:
+            cancel = peer.run(session.cancel)
+            assert encoding.wait(WAIT)
+            prompt, request_id = sent_prompt(peer, session, "admitted")
+        finally:
+            release.set()
+
+        assert cancel.result() is None
+        assert fence(peer) == []
+        assert not prompt.done.is_set()
+        reply(peer, request_id)
+        assert prompt.result().stop_reason == "end_turn"
 
 
 @pytest.mark.parametrize("progress", ["before-write", "would-block", "short-write"])
@@ -879,7 +937,7 @@ def test_malformed_prompt_reply_keeps_tool_evidence(monkeypatch, response):
         assert failure.value.kind == "other"
         assert call_fields(failure.value) == [TOOL_FIELDS]
         assert peer.run(session.cancel).result() is None
-        assert fence(peer) == []
+        assert fence(peer) == [cancel_frame(session)]
         successor, successor_id = sent_prompt(peer, session, "successor")
         reply(peer, successor_id)
         assert successor.result().tool_calls == []

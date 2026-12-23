@@ -165,11 +165,17 @@ class Connection:
             del self._prompts[session_id]
 
     def cancel_prompt(self, session_id: str, owns_prompt: Callable[[object], bool]) -> None:
-        """Queue cancellation for the current prompt if its owner matches."""
+        """Queue cancellation for the session without waiting for it to be written.
+
+        With an outstanding prompt, queue cancellation for that prompt if its owner matches, and
+        otherwise send nothing. With none outstanding, queue a cancellation with no target, ahead of
+        every later prompt. Either way, look again once the message is encoded, and queue it only if
+        the target is still the outstanding prompt, or there is still none.
+        """
         with self._lock:
             self._check_cancel_open()
             target = self._prompts.get(session_id)
-            if target is None or not owns_prompt(target.owner):
+            if target is not None and not owns_prompt(target.owner):
                 return
 
         data = _encode({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}})

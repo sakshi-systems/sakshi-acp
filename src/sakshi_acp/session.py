@@ -250,7 +250,12 @@ class Session:
                           cost=turn.cost)
 
     def cancel(self) -> None:
-        """Queue cancellation for this handle's pending prompt and return without waiting.
+        """Ask the agent to stop what the session is doing and return without waiting.
+
+        With this handle's prompt outstanding, the cancellation is for that prompt. With another
+        handle's prompt outstanding, nothing is sent. With none outstanding, the cancellation is for
+        a turn the agent began, and is written ahead of any prompt sent after it.
+
         Raise ``CancelNotSent`` if the connection has failed or closed.
         """
         self.agent.connection.cancel_prompt(self.id, lambda owner: cast(_Turn, owner).session is self)
