@@ -32,6 +32,8 @@ This applies to launching the agent. A failure to open or configure a later sess
 
 ## A turn
 
+A prompt is a string or a list of the protocol’s [content blocks](https://agentclientprotocol.com/protocol/content), such as text, images and references to files. The library sends a string as one text block and a list unchanged and in order, checking no block. An agent may refuse a block it does not take, which is a [fault](faults.md), or skip it with no sign, so a caller that relays blocks first reads the `promptCapabilities` of the `initialize` answer in `agent.info`. They name kinds only: a block of a kind the agent takes can still be skipped with no sign when the agent cannot read its content, such as an attached archive.
+
 Each connection accepts one outstanding prompt per session ID. A prompt becomes outstanding when it enters the outgoing queue, after the library finishes encoding it. A competing prompt for that ID is refused even through another handle. While a prompt is outstanding, the handle that started it receives the session’s updates and supplies the tool policy for permission requests. Its turn retains the streamed text and tool calls. For an interrupted call, follow [Starting](#starting).
 
 When the turn ends, the caller receives:

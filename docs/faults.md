@@ -17,6 +17,7 @@ Besides its kind and the raw error, every fault carries the **tool calls the tur
 ### Claude Code
 
 - A usage limit arrives as JSON-RPC error `-32003` with the window's reset time, and is `quota`.
+- A prompt with a content block of a kind the adapter does not take is refused before the turn starts, as `-32602`, and is `other`.
 - Every other failed turn is `-32603` with an error kind in its data:
   - `billing_error` and `account_on_hold` are `quota`;
   - `overloaded`, `rate_limit` (a limit that is not the usage limit) and `server_error` are `transient`;
@@ -27,6 +28,7 @@ Claude retries a lost connection on its own for about three minutes. Only then d
 ### Codex
 
 - A usage limit or a spend limit arrives as `-32003`, and is `quota`.
+- A prompt with a content block of a kind the adapter does not take is refused before the turn starts, as `-32602`, and is `other`.
 - Every other failed turn is `-32603` with Codex's error info in its data:
   - `serverOverloaded`, `rateLimitExceeded` and `internalServerError` are `transient`;
   - everything else is `other`, including `unauthorized`, `badRequest`, `modelNotFound` and `contextWindowExceeded`.
