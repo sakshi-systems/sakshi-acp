@@ -13,7 +13,7 @@ One Python client for three coding agents over the [Agent Client Protocol](https
 - Starts a session in a working directory with a model and an effort, both required, under one name for all agents.
 - Sends a prompt as text or as the [protocol's content blocks](docs/session.md#a-turn), such as images and file references.
 - Returns each turn's answer, stop reason, token usage and, where the agent sends it, subscription quota.
-- Continues a session, loads it by id from another process, and lets the caller [request cancellation](docs/session.md#cancelling) of its current prompt.
+- Continues a session, loads it by id from another process, and lets the caller [request cancellation](docs/session.md#cancelling) of what it is doing.
 - Sets a session's system prompt, tools, environment and loaded sources where each agent allows, and refuses to start a session whose value its agent cannot set per session.
 - Answers permission requests unattended using the owning session’s tool policy and [refuses requests without an owner](docs/session.md#continuing-and-loading).
 - Reports every failed turn as `quota`, `transient` or `other`, with the raw error and the tool calls already made.

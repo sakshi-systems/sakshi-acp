@@ -63,13 +63,15 @@ If the permission handler raises an ordinary exception, for example because the 
 
 ## Cancelling
 
-`session.cancel()` takes no arguments. On an open connection it captures the outstanding prompt started through that handle when it first checks for a target. If there is none, it returns `None` without sending anything. This includes a prompt still being prepared and a prompt whose reply the connection already accepted, even if the prompting thread has yet to wake up.
+`session.cancel()` takes no arguments. It asks the agent to stop what the session is doing, whether or not a prompt is outstanding. On an open connection it looks once for the session’s outstanding prompt and takes it as its target. A prompt still being prepared is not outstanding, nor is one whose reply the connection already accepted, even if the prompting thread has yet to wake up. A prompt started through another handle is not this handle’s to cancel, and the call returns `None` without sending anything.
 
-The library keeps that original target while preparing the cancellation. If the prompt is still current, the library queues the cancellation behind earlier messages. The call returns `None` without waiting for pipe space, delivery or a reply.
+The library keeps to what it found while preparing the cancellation. If the target is still current, or there was no outstanding prompt and there is still none, the library queues the cancellation behind earlier messages. Otherwise it sends nothing. The call returns `None` without waiting for pipe space, delivery or a reply.
 
-If the captured prompt ends before the first cancellation byte is written, the library drops the cancellation. Once a byte goes out, the writer finishes that message before sending a successor prompt unless the connection fails. This ordering governs what the client writes. The notification carries only the session ID, so the library cannot control when the agent handles it.
+A cancellation with no target is for [a turn the agent began](#unsolicited-turns). It goes out ahead of any prompt sent after it and is never meant for that prompt. What it stops is the agent’s to decide. Claude Code stops the turn it began, and the session’s background workflows with it, on an idle session too. Hermes ends only its own client’s prompts, so a turn begun elsewhere goes on with no sign. Codex has not been tried.
 
-`CancelNotSent` means the connection has already failed or closed when the library checks for a target or tries to queue the cancellation. That failure takes precedence even on an idle handle. A later connection failure reaches outstanding prompts through [the usual failure path](#ending). Only the prompting call tells how the turn ended. Its stop reason can be `cancelled` or another reason, or the call can raise a [fault](faults.md).
+If the target ends before the first cancellation byte is written, the library drops the cancellation. Once a byte goes out, the writer finishes that message before sending a successor prompt unless the connection fails. This ordering governs what the client writes. The notification carries only the session ID, so the library cannot control when the agent handles it.
+
+`CancelNotSent` means the connection has already failed or closed when the library checks for a target or tries to queue the cancellation. That failure takes precedence even on an idle handle. A later connection failure reaches outstanding prompts through [the usual failure path](#ending). Only the prompting call tells how a prompt’s turn ended. Its stop reason can be `cancelled` or another reason, or the call can raise a [fault](faults.md).
 
 Cancellation never closes the agent. If the agent ignores the request, the caller may [close the agent](#ending), closing the client connection shared by all its sessions, then [load the session](#continuing-and-loading) by ID on another agent.
 
@@ -77,7 +79,7 @@ How long to let a turn run before cancelling it is the caller's policy, as retri
 
 ## Unsolicited turns
 
-An agent may start a turn that no prompt asked for. A Claude session does this when another Claude session messages it. The library reports such a turn to the caller through the session's update stream, attributed to its session. It arrives there, not as a turn result.
+An agent may start a turn that no prompt asked for. A Claude session does this when another Claude session messages it. The library reports such a turn to the caller through the session's update stream, attributed to its session. It arrives there, not as a turn result. The caller can [request its cancellation](#cancelling).
 
 ## Ending
 
