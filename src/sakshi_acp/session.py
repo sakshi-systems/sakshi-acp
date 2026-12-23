@@ -224,15 +224,20 @@ class Session:
         self.models: list[str] = []
         self.efforts: list[str] = []
 
-    def prompt(self, text: str) -> TurnResult:
+    def prompt(self, text: str | list[dict]) -> TurnResult:
         """Run one turn and wait for it to end, without a bound of the library's own. A failed turn
-        raises ``Fault``."""
+        raises ``Fault``.
+
+        A string goes out as one text block. A list of the protocol's content blocks goes out unchanged
+        and in order, with no block inspected.
+        """
         connection = self.agent.connection
         connection.check_request_thread()
         turn = _Turn(self)
+        blocks = [{"type": "text", "text": text}] if isinstance(text, str) else text
         try:
             result = connection.request(
-                "session/prompt", {"sessionId": self.id, "prompt": [{"type": "text", "text": text}]},
+                "session/prompt", {"sessionId": self.id, "prompt": blocks},
                 prompt_owner=turn)
         except RpcError as exc:
             raise self.agent.fault(exc, turn.calls()) from None
