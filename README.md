@@ -38,7 +38,7 @@ The adapters change fast, so the versions are pinned on purpose. A pin moves onl
 
 | Adapter | Version | As of |
 |---|---|---|
-| `@agentclientprotocol/claude-agent-acp` | 0.118.1 | 2026-12-18 |
+| `@agentclientprotocol/claude-agent-acp` | 0.119.2 | 2026-12-23 |
 | `@agentclientprotocol/codex-acp` | 2.16.1 | 2026-12-18 |
 | Hermes Agent | commit `b3b4d4a` (1.0.7) | 2026-12-18 |
 

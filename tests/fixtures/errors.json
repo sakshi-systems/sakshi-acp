@@ -1,5 +1,5 @@
 {
- "_about": "Error answers by agent. 'recorded' ones were provoked against the pinned adapters, with paths and ids replaced by placeholders; 'source' ones are built as the adapters' published code builds them at the pinned versions. 'resets_at' is the reset time a quota fault must carry.",
+ "_about": "Error answers by agent. 'recorded' ones were provoked against real adapters, each at the version pinned when the recording was made, with paths and ids replaced by placeholders; 'source' ones are built as the adapters' published code builds them at the pinned versions. 'resets_at' is the reset time a quota fault must carry.",
  "claude": [
   {
    "origin": "recorded",

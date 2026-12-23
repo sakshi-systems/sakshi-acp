@@ -1,5 +1,5 @@
 {
- "_about": "Tool-call updates as the pinned adapters streamed them in recorded turns, with ids and paths replaced by placeholders, and the calls a fault must carry.",
+ "_about": "Tool-call updates as real adapters, each at the version pinned when the recording was made, streamed them in recorded turns, with ids and paths replaced by placeholders, and the calls a fault must carry.",
  "claude": {
   "updates": [
    {
